@@ -229,13 +229,15 @@ app.post('/api/invoices/:month', async (req, res) => {
     // ── Reconcile unmatched pending returns ──────────────────────────────────
     // Runs after orders are (re)inserted so any returns whose amazon_order_id
     // now matches an order row get promoted from 'unmatched' → 'pending'.
+    // Also re-links 'pending' returns whose order_id was nulled by the
+    // delete+reinsert above (FK is ON DELETE SET NULL).
     await client.query(`
       UPDATE pending_returns pr
       SET order_id   = o.id,
           invoice_id = o.invoice_id,
           status     = 'pending'
       FROM orders o
-      WHERE pr.status          = 'unmatched'
+      WHERE (pr.status = 'unmatched' OR (pr.status = 'pending' AND pr.order_id IS NULL))
         AND pr.amazon_order_id IS NOT NULL
         AND o.amazon_order_id  = pr.amazon_order_id
     `);
@@ -472,14 +474,16 @@ async function syncMonth(month) {
       );
     }
 
-    // ── Reconcile unmatched pending returns ──────────────────────────────────
+    // ── Reconcile unmatched / orphaned pending returns ───────────────────────
+    // Also re-links 'pending' returns whose order_id was nulled by the
+    // delete+reinsert above (FK is ON DELETE SET NULL).
     await client.query(`
       UPDATE pending_returns pr
       SET order_id   = o.id,
           invoice_id = o.invoice_id,
           status     = 'pending'
       FROM orders o
-      WHERE pr.status          = 'unmatched'
+      WHERE (pr.status = 'unmatched' OR (pr.status = 'pending' AND pr.order_id IS NULL))
         AND pr.amazon_order_id IS NOT NULL
         AND o.amazon_order_id  = pr.amazon_order_id
     `);
