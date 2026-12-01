@@ -216,7 +216,7 @@ Both require `Authorization: Bearer <CRON_SECRET>` (sent automatically by Vercel
 - `frontend/src/lib/utils.js` — `calcCommission`, `fmt`, `fmtMonth`, `STATUS_OPTIONS`, `parseShopifyCSV`
 - `frontend/src/pages/` — Dashboard, InvoicePage, SkuPage, HistoryPage, CreditsPage, ShipmentsPage
 - `frontend/src/components/RecordPaymentModal.jsx` — modal for recording LiftUp invoice payments and commission receipts
-- `frontend/src/components/ProcessReturnModal.jsx` — modal for processing a pending return (before/after disposition; on "after" lets user toggle which credit type(s) — retail and/or commission — actually apply)
+- `frontend/src/components/ProcessReturnModal.jsx` — modal for processing a pending return: lists every sold line on the Amazon order (all ticked at full qty by default) so the user can pick which units came back; before/after disposition; on "after" lets user toggle which credit type(s) — retail and/or commission — actually apply
 
 ## API endpoints
 | Method | Path | Purpose |
@@ -248,7 +248,8 @@ Both require `Authorization: Bearer <CRON_SECRET>` (sent automatically by Vercel
 | POST | `/api/email/unmatched/:id/resolve` | Mark unmatched email resolved |
 | POST | `/api/email/unmatched/:id/reprocess` | Re-run the parser on a stored unmatched email (marks resolved on success) |
 | GET | `/api/returns/pending` | List pending/unmatched returns with order + invoice details |
-| POST | `/api/returns/:id/process` | Process a return: `{ disposition: 'before' \| 'after', credit_types?: ['retail'\|'commission', ...] }` — updates order status, generates credits for 'after' (defaults to both types; pass a subset when only one side actually applies), recalculates invoice totals |
+| GET | `/api/returns/:id/lines` | All `sold` order lines on the same Amazon order (same invoice, same `amazon_order_id`, falling back to `order_no`) — the units a return can cover |
+| POST | `/api/returns/:id/process` | Process a return: `{ disposition: 'before' \| 'after', credit_types?: ['retail'\|'commission', ...], lines?: [{ order_id, qty }] }` — `lines` picks which units came back (omit = full return of every line); updates order status, generates credits for 'after' (defaults to both types; pass a subset when only one side actually applies), recalculates invoice totals |
 | POST | `/api/returns/:id/dismiss` | Dismiss a return without action |
 | GET | `/api/shipments` | List all shipments ordered by created_at DESC |
 | POST | `/api/shipments/:id/retry-sync` | Retry Shopify fulfillment sync for a failed shipment |
@@ -301,7 +302,9 @@ Two paths create credits:
 
 **2. Returns flow** (`source='return_processed'`): when a pending return is processed with `disposition='after'` via `POST /api/returns/:id/process`, credits are created without changing the order's status or invoice totals (invoice was already sent). By default both a retail and a commission credit are created; `ProcessReturnModal` lets the user uncheck one side — e.g. when LiftUp invoiced us for the sale but we never invoiced LiftUp commission on it, only the retail credit applies. These credits survive subsequent invoice re-saves.
 
-**Returns flow, `disposition='before'`**: the order is set to `before` (excluded from invoice totals) and both a retail and a commission credit are created **already `status='canceled'`** (reason "Returned before invoice"). They are a reference record of the return only. The invoice's `total_retail`, `total_commission` and `total_credit` are recalculated from its remaining orders (`total_credit` = retail value of `after` orders, same formula as invoice save — previously it was reset to 0).
+**Partial returns**: one Amazon order can have several lines (e.g. Raizer + carry case) and qty > 1. The modal lists every `sold` line on the order and the user picks which lines / how many units came back; credits are created per selected line for the returned qty only. The processed return's `notes` records what came back (e.g. `Returned: Raizer M Carry Case ×1`). Use this instead of adding credits by hand.
+
+**Returns flow, `disposition='before'`**: the order is set to `before` (excluded from invoice totals) and both a retail and a commission credit are created **already `status='canceled'`** (reason "Returned before invoice"). They are a reference record of the return only. The invoice's `total_retail`, `total_commission` and `total_credit` are recalculated from its remaining orders. A partially returned line (returned qty < line qty) is split into the kept row (`sold`, qty reduced) and a new `before` row for the returned units (note "Partial return"). (`total_credit` = retail value of `after` orders, same formula as invoice save — previously it was reset to 0).
 
 Credits start as `status='open'` (except the canceled-on-creation case above). They can be:
 - **Auto-applied**: when a later-month invoice is saved, all open credits from prior months are automatically inserted as negative adjustment lines and marked `status='applied'`
@@ -342,6 +345,8 @@ Credits start as `status='open'` (except the canceled-on-creation case above). T
 4. Re-save the source invoice → credits survive (not deleted by invoice save)
 5. Navigate to Credits page → order # column matches the source order; apply credits to a future invoice manually
 6. Process with `disposition='before'` → order excluded from invoice totals; 2 credits created with `status='canceled'`, visible under "Show canceled", never auto-applied
+7. Multi-line order (e.g. #11453 Raizer + carry case): untick one line → credits only for the ticked line; `pending_returns.notes` lists the returned units
+8. `before` with partial qty on a qty>1 line → row split into `sold` (kept) + `before` (returned); invoice totals drop by only the returned units
 
 ### Feature 5 — Canceling credits
 1. Credits page → "Cancel out" on an open credit → moves to Canceled list with reason + date
