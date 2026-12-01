@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import { api } from '../lib/api'
 import { fmt, fmtMonth } from '../lib/utils'
 
@@ -7,6 +7,27 @@ export default function ProcessReturnModal({ returnItem, onClose, onProcessed })
   const [error,   setError]   = useState(null)
   const [retailCredit,     setRetailCredit]     = useState(true)
   const [commissionCredit, setCommissionCredit] = useState(true)
+  const [lines,    setLines]    = useState(null)   // order lines on this Amazon order
+  const [selected, setSelected] = useState({})     // order_id → returned qty (0 = not returned)
+
+  const isMatched = !!returnItem.order_id || !!returnItem.order_no
+
+  useEffect(() => {
+    if (!isMatched) return
+    api.getReturnLines(returnItem.id)
+      .then(ls => {
+        setLines(ls)
+        // Default: full return — every line, full quantity
+        setSelected(Object.fromEntries(ls.map(l => [l.id, l.qty || 1])))
+      })
+      .catch(e => setError(e.message))
+  }, [returnItem.id, isMatched])
+
+  const picked = (lines || [])
+    .filter(l => selected[l.id] > 0)
+    .map(l => ({ line: l, qty: selected[l.id] }))
+  const retailTotal = picked.reduce((s, p) => s + Number(p.line.sale_price) * p.qty, 0)
+  const commTotal   = picked.reduce((s, p) => s + Number(p.line.comm_total) * p.qty, 0)
 
   async function handle(disposition) {
     setSaving(true)
@@ -15,7 +36,8 @@ export default function ProcessReturnModal({ returnItem, onClose, onProcessed })
       const credit_types = disposition === 'after'
         ? [retailCredit && 'retail', commissionCredit && 'commission'].filter(Boolean)
         : undefined
-      await api.processReturn(returnItem.id, { disposition, credit_types })
+      const sel = picked.map(p => ({ order_id: p.line.id, qty: p.qty }))
+      await api.processReturn(returnItem.id, { disposition, credit_types, lines: sel })
       onProcessed()
     } catch (e) {
       setError(e.message)
@@ -34,7 +56,7 @@ export default function ProcessReturnModal({ returnItem, onClose, onProcessed })
     }
   }
 
-  const isMatched = !!returnItem.order_id || !!returnItem.order_no
+  const noneSelected = picked.length === 0
 
   return (
     <div className="modal-overlay" onClick={onClose}>
@@ -54,13 +76,6 @@ export default function ProcessReturnModal({ returnItem, onClose, onProcessed })
               <div style={{ marginBottom: 4 }}>
                 <span style={{ color: 'var(--text2)' }}>Shopify Order: </span>
                 <strong>{returnItem.order_no}</strong>
-              </div>
-            )}
-            {returnItem.sku_name && (
-              <div style={{ marginBottom: 4 }}>
-                <span style={{ color: 'var(--text2)' }}>SKU: </span>
-                {returnItem.sku_name} × {returnItem.qty}
-                {returnItem.sale_price && <span style={{ color: 'var(--text2)' }}> ({fmt(returnItem.sale_price)} each)</span>}
               </div>
             )}
             {returnItem.invoice_month && (
@@ -83,14 +98,60 @@ export default function ProcessReturnModal({ returnItem, onClose, onProcessed })
             </div>
           )}
 
-          {isMatched && (
+          {isMatched && lines === null && !error && (
+            <p style={{ fontSize: 13, color: 'var(--text2)' }}>Loading order lines…</p>
+          )}
+
+          {isMatched && lines && lines.length === 0 && (
+            <div className="alert alert-warn" style={{ marginBottom: '1rem', fontSize: 13 }}>
+              ⚠ No sold lines left on this order — it may already have been marked returned in the invoice editor. Dismiss if so.
+            </div>
+          )}
+
+          {isMatched && lines && lines.length > 0 && (
             <>
+              <p style={{ fontWeight: 600, marginBottom: '0.5rem' }}>What was returned?</p>
+              <div style={{ border: '1px solid var(--border)', borderRadius: 6, marginBottom: '0.5rem' }}>
+                {lines.map(l => {
+                  const max = l.qty || 1
+                  const q   = selected[l.id] || 0
+                  return (
+                    <div key={l.id} style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', padding: '0.5rem 0.75rem', borderBottom: '1px solid var(--border)', fontSize: 13 }}>
+                      <input
+                        type="checkbox"
+                        checked={q > 0}
+                        onChange={e => setSelected(s => ({ ...s, [l.id]: e.target.checked ? max : 0 }))}
+                      />
+                      <span style={{ flex: 1 }}>
+                        {l.sku_name || l.sku}
+                        <span style={{ color: 'var(--text2)' }}> — {fmt(l.sale_price)} each</span>
+                      </span>
+                      {max > 1 ? (
+                        <select
+                          value={q}
+                          onChange={e => setSelected(s => ({ ...s, [l.id]: Number(e.target.value) }))}
+                        >
+                          {Array.from({ length: max + 1 }, (_, n) => (
+                            <option key={n} value={n}>{n} of {max}</option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span style={{ color: 'var(--text2)' }}>× 1</span>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+              <p style={{ fontSize: 12, color: 'var(--text2)', marginBottom: '1.25rem' }}>
+                Selected: retail {fmt(retailTotal)} · commission {fmt(commTotal)}
+              </p>
+
               <p style={{ fontWeight: 600, marginBottom: '0.5rem' }}>When did this return occur?</p>
               <p style={{ fontSize: 13, color: 'var(--text2)', marginBottom: '1rem' }}>
                 This determines whether to exclude it from the original invoice totals (<em>same month</em> — credits are logged as canceled for reference, never applied) or generate a credit memo (<em>after invoice was sent</em>).
               </p>
               <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', marginBottom: '0.75rem' }}>
-                <button className="btn" onClick={() => handle('before')} disabled={saving}>
+                <button className="btn" onClick={() => handle('before')} disabled={saving || noneSelected}>
                   Same month as invoice
                 </button>
               </div>
@@ -111,7 +172,7 @@ export default function ProcessReturnModal({ returnItem, onClose, onProcessed })
                 <button
                   className="btn btn-primary"
                   onClick={() => handle('after')}
-                  disabled={saving || (!retailCredit && !commissionCredit)}
+                  disabled={saving || noneSelected || (!retailCredit && !commissionCredit)}
                 >
                   Create credit{(retailCredit && commissionCredit) ? 's' : ''}
                 </button>

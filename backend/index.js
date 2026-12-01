@@ -1394,7 +1394,40 @@ app.get('/api/returns/pending', async (_, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// All order lines belonging to the same Amazon order as a return (same invoice,
+// same amazon_order_id — falls back to order_no when amazon_order_id is missing).
+// One Amazon order can hold several SKUs, e.g. a Raizer + carry case.
+// Only 'sold' lines are returnable — lines already marked before/after would double-credit.
+async function getReturnLines(db, ret) {
+  if (!ret.order_id) return [];
+  const { rows: [linked] } = await db.query('SELECT * FROM orders WHERE id=$1', [ret.order_id]);
+  if (!linked) return [];
+  const { rows } = await db.query(
+    `SELECT o.id, o.order_no, o.sku, o.qty, o.sale_price, o.comm_total, o.status, o.invoice_id,
+            s.name AS sku_name
+     FROM orders o LEFT JOIN sku_config s ON s.sku = o.sku
+     WHERE o.invoice_id = $1
+       AND o.status = 'sold'
+       AND ( (o.amazon_order_id IS NOT NULL AND o.amazon_order_id = $2)
+          OR (o.order_no IS NOT NULL AND o.order_no = $3) )
+     ORDER BY o.id`,
+    [linked.invoice_id, ret.amazon_order_id || linked.amazon_order_id, linked.order_no]
+  );
+  return rows;
+}
+
+app.get('/api/returns/:id/lines', async (req, res) => {
+  try {
+    const { rows } = await pool.query('SELECT * FROM pending_returns WHERE id=$1', [req.params.id]);
+    if (!rows.length) return res.status(404).json({ error: 'Not found' });
+    res.json(await getReturnLines(pool, rows[0]));
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 // Process a return from the pending_returns queue.
+//
+// `lines: [{ order_id, qty }]` selects which order lines / how many units came
+// back. Omit it for a full return (every line of the Amazon order, full qty).
 //
 // 'after'  — return happened after the invoice was already sent to LiftUp.
 //            The original sale stands; invoice totals are NOT touched.
@@ -1409,9 +1442,10 @@ app.get('/api/returns/pending', async (_, res) => {
 //            Order status set to 'before' (excluded from totals); invoice totals
 //            recalculated. Retail + commission credits are still created, but
 //            already status='canceled' — a reference record of the return that
-//            is never applied to any invoice.
+//            is never applied to any invoice. A partially returned line is split
+//            into a kept row ('sold') and a returned row ('before').
 app.post('/api/returns/:id/process', async (req, res) => {
-  const { disposition, note, credit_types } = req.body;
+  const { disposition, note, credit_types, lines } = req.body;
   if (!['before', 'after'].includes(disposition)) {
     return res.status(400).json({ error: 'disposition must be before or after' });
   }
@@ -1428,33 +1462,47 @@ app.post('/api/returns/:id/process', async (req, res) => {
     const ret = rows[0];
     if (!ret.order_id) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'No matching order on record — update amazon_order_id manually first' }); }
 
-    const { rows: [order] } = await client.query(
-      `SELECT o.*, s.name AS sku_name, i.month
-       FROM orders o
-       LEFT JOIN sku_config s ON s.sku = o.sku
-       JOIN invoices i ON i.id = o.invoice_id
-       WHERE o.id = $1`,
-      [ret.order_id]
-    );
+    const available = await getReturnLines(client, ret);
+    if (!available.length) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'No sold order lines left to return on this order' }); }
+    const invoiceId = available[0].invoice_id;
+    const { rows: [inv] } = await client.query('SELECT month FROM invoices WHERE id=$1', [invoiceId]);
+
+    // Resolve the selection: default = full return of every line.
+    let selected;
+    if (Array.isArray(lines)) {
+      const byId = Object.fromEntries(available.map(l => [l.id, l]));
+      selected = [];
+      for (const l of lines) {
+        const line = byId[Number(l.order_id)];
+        const qty  = Number(l.qty);
+        if (!line) { await client.query('ROLLBACK'); return res.status(400).json({ error: `Order line ${l.order_id} is not part of this return` }); }
+        if (!Number.isInteger(qty) || qty < 1 || qty > (line.qty || 1)) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ error: `Invalid quantity ${l.qty} for ${line.sku_name || line.sku} (max ${line.qty || 1})` });
+        }
+        selected.push({ line, qty });
+      }
+      if (!selected.length) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'Select at least one returned item' }); }
+    } else {
+      selected = available.map(line => ({ line, qty: line.qty || 1 }));
+    }
 
     // 'after'  → open credits for the selected credit_types (invoice already sent;
     //             original sale stands, totals unchanged).
     // 'before' → both credits, created already canceled, purely as a record.
-    {
-      const skuName  = order.sku_name || order.sku;
-      const qty      = order.qty || 1;
-      const isBefore = disposition === 'before';
-      const types    = isBefore ? ['retail', 'commission'] : creditTypes;
-      const amounts  = {
-        retail:     +(Number(order.sale_price) * qty).toFixed(2),
-        commission: +(Number(order.comm_total) * qty).toFixed(2),
+    const isBefore = disposition === 'before';
+    const types    = isBefore ? ['retail', 'commission'] : creditTypes;
+    for (const { line, qty } of selected) {
+      const amounts = {
+        retail:     +(Number(line.sale_price) * qty).toFixed(2),
+        commission: +(Number(line.comm_total) * qty).toFixed(2),
       };
       for (const type of types) {
         await client.query(
           `INSERT INTO credits (source_invoice_id, credit_type, sku, sku_name, amount, source_month, source, order_no,
                                 status, canceled_at, cancel_reason)
            VALUES ($1,$2,$3,$4,$5,$6,'return_processed',$7,$8,$9,$10)`,
-          [order.invoice_id, type, order.sku, skuName, amounts[type], order.month, order.order_no || null,
+          [invoiceId, type, line.sku, line.sku_name || line.sku, amounts[type], inv.month, line.order_no || null,
            isBefore ? 'canceled' : 'open',
            isBefore ? new Date() : null,
            isBefore ? 'Returned before invoice' : null]
@@ -1462,13 +1510,29 @@ app.post('/api/returns/:id/process', async (req, res) => {
       }
     }
 
-    if (disposition === 'before') {
-      // Return before billing — exclude from invoice totals (credits were logged as canceled above).
-      await client.query('UPDATE orders SET status=$1 WHERE id=$2', ['before', ret.order_id]);
+    if (isBefore) {
+      // Return before billing — exclude returned units from invoice totals
+      // (credits were logged as canceled above). Partial line → split the row.
+      for (const { line, qty } of selected) {
+        if (qty >= (line.qty || 1)) {
+          await client.query(`UPDATE orders SET status='before' WHERE id=$1`, [line.id]);
+        } else {
+          await client.query('UPDATE orders SET qty = qty - $1 WHERE id=$2', [qty, line.id]);
+          await client.query(
+            `INSERT INTO orders
+               (invoice_id, order_no, order_date, sku, qty, channel, sale_price,
+                status, note, comm_flat, comm_mkt, comm_amz, comm_total, amazon_order_id)
+             SELECT invoice_id, order_no, order_date, sku, $1, channel, sale_price,
+                    'before', 'Partial return', comm_flat, comm_mkt, comm_amz, comm_total, amazon_order_id
+             FROM orders WHERE id=$2`,
+            [qty, line.id]
+          );
+        }
+      }
 
       const { rows: allOrders } = await client.query(
         'SELECT status, sale_price, comm_total, qty FROM orders WHERE invoice_id=$1',
-        [order.invoice_id]
+        [invoiceId]
       );
       const sold = allOrders.filter(o => o.status === 'sold');
       const totalRetail     = +sold.reduce((s, o) => s + Number(o.sale_price) * (o.qty||1), 0).toFixed(2);
@@ -1478,15 +1542,16 @@ app.post('/api/returns/:id/process', async (req, res) => {
         .reduce((s, o) => s + Number(o.sale_price) * (o.qty||1), 0).toFixed(2);
       await client.query(
         `UPDATE invoices SET total_retail=$1, total_commission=$2, total_credit=$3, updated_at=NOW() WHERE id=$4`,
-        [totalRetail, totalCommission, totalCredit, order.invoice_id]
+        [totalRetail, totalCommission, totalCredit, invoiceId]
       );
     }
 
-    // Mark return as processed
+    // Mark return as processed, recording exactly which units came back
+    const summary = 'Returned: ' + selected.map(({ line, qty }) => `${line.sku_name || line.sku} ×${qty}`).join(', ');
     await client.query(
       `UPDATE pending_returns SET status='processed', disposition=$1, processed_at=NOW(), notes=$2
        WHERE id=$3`,
-      [disposition, note || null, ret.id]
+      [disposition, note ? `${summary}\n${note}` : summary, ret.id]
     );
 
     await client.query('COMMIT');

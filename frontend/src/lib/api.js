@@ -44,6 +44,7 @@ export const api = {
   pollEmails:         ()           => req('GET',    '/api/email/poll'),
 
   getPendingReturns:  ()           => req('GET',    '/api/returns/pending'),
+  getReturnLines:     (id)         => req('GET',    `/api/returns/${id}/lines`),
   processReturn:      (id, d)      => req('POST',   `/api/returns/${id}/process`, d),
   dismissReturn:      (id)         => req('POST',   `/api/returns/${id}/dismiss`),
 
