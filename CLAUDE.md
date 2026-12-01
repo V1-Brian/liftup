@@ -267,17 +267,8 @@ Outbound emails currently send HTML body only. Attaching PDFs fails with "0 byte
 ### "Paid to LiftUp" threshold inconsistent with practice
 `POST /api/payments` and the QB-receipt email handler mark `mfr_invoice_paid=true` once payments reach `total_retail + adjustments − total_commission`. Since we actually pay full retail, a partial payment can flip an invoice to paid early. Fix: threshold should be `total_retail + retail adjustments` (exclude `commission_credit` adjustments), matching the Dashboard.
 
-### Shopify re-sync resets order statuses (confirmed 2026-12-01, not fixed)
-`syncMonth()` (`backend/index.js`) deletes every order on the month's invoice and re-inserts them from Shopify; `processOrders()` (`backend/shopify.js`) hard-codes `status: 'sold'` and sets no `note`. Existing order statuses and notes are not carried over (invoice status fields and adjustments *are* preserved). So re-syncing a month after any order was marked `before` / `after` / `warranty` / `rental` — manually in the invoice editor or via the returns flow — silently:
-- flips those lines back to `sold` and adds them back into `total_retail` / `total_commission`
-- removes the `before` row created by a partial-return split (the kept row comes back at full original qty)
-- drops per-order notes
-
-Credits already created are untouched (they're denormalized and keyed by `order_no`), so the invoice ends up overstated while the credits still exist. Triggers: the "Sync" button on the invoice page, the Dashboard sync button (always last month), and the `monthly-sync` cron (last month, on the 1st — usually the first build of that invoice, so low risk). The invoice-page sync replaces the editor state with the synced result, so saving afterwards also persists the reset.
-
-Exposed as of 2026-12-01: Jul 2026 #11427 and Aug 2026 #11438 (both `before`). Don't re-sync those months until fixed.
-
-Fix: in `syncMonth`, load the existing orders first and carry over `status` / `note` by `order_no + sku` (and re-create split rows), the same way adjustments are preserved.
+### Shopify re-sync drops lines that aren't in Shopify
+`syncMonth()` deletes every order on the month's invoice and re-inserts what Shopify returns. Order *state* is carried over (see "Shopify sync preserves order state" below), but a line that exists only in our DB — added by hand in the invoice editor, or an order canceled in Shopify since — is removed by a re-sync. Canceled-in-Shopify removal is intended; hand-added lines are not.
 
 ### Data anomalies (as of 2026-11-03, not corrected)
 - **Jul 2026**: `mfr_amount_paid` = $36,330 vs. $1,983 due — looks like a multi-month payment allocated entirely to July.
@@ -295,6 +286,17 @@ Leads with two outstanding-balance cards, each listing unpaid months oldest firs
 - The paid flags win: a month flagged paid (including manually) shows $0 outstanding.
 
 Below that: an **All-time totals** row (invoices, retail, commission, paid to LiftUp, commission received), then the full invoice table. Pending returns and unmatched-email warnings still appear at the top.
+
+---
+
+## Shopify sync preserves order state
+Shopify always reports lines as `sold`, and `syncMonth()` deletes + re-inserts the month's orders. Before 2026-12-01 this silently reset returns / warranty / rental lines to `sold` (re-inflating invoice totals) and dropped notes. Now `carryOverOrderState(fresh, existing)` in `backend/index.js` copies `status` and `note` from the existing rows onto the fresh Shopify lines, matched by `order_no + sku`:
+- Existing rows for a key form a pool of units; non-sold rows are consumed first, so a partial-return split (e.g. 2 `sold` + 1 `before`) comes back as the same split.
+- Units Shopify reports beyond what existed come back `sold`; if Shopify's qty shrank, returned units are kept in preference to sold ones.
+- Price, channel, date and `amazon_order_id` always come from Shopify.
+- Lines missing from Shopify are dropped (see Known issues).
+
+Applies to the invoice-page Sync button, the Dashboard sync button and the `monthly-sync` cron.
 
 ---
 
@@ -369,5 +371,6 @@ Credits start as `status='open'` (except the canceled-on-creation case above). T
 ### Regression checks
 - Existing invoice save/load works unchanged
 - Shopify sync completes without touching credits or payments
+- Re-syncing a month keeps `before` / `after` / `warranty` / `rental` statuses, notes and partial-return splits; totals unchanged (verified 2026-12-01 on Jul + Aug 2026 with stubbed Shopify fetch + rollback)
 - SKU page and History page load without errors
 - `PATCH /api/invoices/:month/status` still works for manual overrides

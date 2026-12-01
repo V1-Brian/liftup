@@ -387,6 +387,54 @@ app.delete('/api/invoices/:month', async (req, res) => {
 });
 
 // ── SHOPIFY SYNC ─────────────────────────────────────────────────────────────
+// Carry existing order state (status / note / partial-return splits) onto fresh
+// Shopify lines. Shopify always reports lines as 'sold', so without this a
+// re-sync would undo returns, warranty/rental flags and notes.
+//
+// Matched by order_no + sku. Existing rows for a key form a pool of units;
+// non-sold rows are consumed first, so a split line (e.g. 1 sold + 1 before)
+// comes back as the same split. Any fresh units beyond what existed are 'sold'.
+// Price, channel, date and amazon_order_id always come from Shopify.
+function carryOverOrderState(freshOrders, existingRows) {
+  const pools = {};
+  for (const r of existingRows) {
+    if (!r.order_no) continue;
+    const key = `${r.order_no}|${r.sku}`;
+    (pools[key] ||= []).push({ status: r.status || 'sold', note: r.note || '', qty: r.qty || 1 });
+  }
+  for (const p of Object.values(pools)) {
+    p.sort((a, b) => (a.status === 'sold') - (b.status === 'sold')); // non-sold first
+  }
+
+  const out = [];
+  for (const o of freshOrders) {
+    const pool = pools[`${o.order_no}|${o.sku}`];
+    let remaining = o.qty || 1;
+    if (pool) {
+      while (remaining > 0 && pool.length) {
+        const r    = pool[0];
+        const take = Math.min(r.qty, remaining);
+        out.push({ ...o, qty: take, status: r.status, note: r.note });
+        remaining -= take;
+        r.qty     -= take;
+        if (r.qty <= 0) pool.shift();
+      }
+    }
+    if (remaining > 0) out.push({ ...o, qty: remaining });
+  }
+
+  // Merge adjacent identical rows produced by the split logic (same line, same state)
+  const merged = [];
+  for (const o of out) {
+    const prev = merged[merged.length - 1];
+    if (prev && prev.order_no === o.order_no && prev.sku === o.sku &&
+        prev.status === o.status && prev.note === o.note && prev.sale_price === o.sale_price) {
+      prev.qty += o.qty;
+    } else merged.push({ ...o });
+  }
+  return merged;
+}
+
 // Shared logic: fetch Shopify orders for a month, enrich, and save/upsert invoice
 async function syncMonth(month) {
   const store        = process.env.SHOPIFY_STORE;
@@ -406,21 +454,27 @@ async function syncMonth(month) {
 
     // Fetch fresh orders from Shopify
     const shopifyOrders = await fetchOrdersForMonth(store, token, month);
-    const orders = processOrders(shopifyOrders, skuMap);
 
-    // Preserve existing invoice status fields and adjustments if invoice already exists
+    // Preserve existing invoice status fields, adjustments and order state if invoice already exists
     const { rows: existing } = await client.query(
       'SELECT * FROM invoices WHERE month=$1', [month]
     );
     const prev = existing[0] || {};
 
     let adjustments = [];
+    let prevOrders  = [];
     if (prev.id) {
       const { rows: prevAdj } = await client.query(
         'SELECT label, amount, adj_type, credit_id FROM adjustments WHERE invoice_id=$1', [prev.id]
       );
       adjustments = prevAdj;
+      const { rows } = await client.query(
+        'SELECT order_no, sku, qty, status, note FROM orders WHERE invoice_id=$1 ORDER BY id', [prev.id]
+      );
+      prevOrders = rows;
     }
+
+    const orders = carryOverOrderState(processOrders(shopifyOrders, skuMap), prevOrders);
 
     // Enrich orders with commissions
     const enriched = orders.map(o => {
