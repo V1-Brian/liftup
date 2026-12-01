@@ -267,6 +267,18 @@ Outbound emails currently send HTML body only. Attaching PDFs fails with "0 byte
 ### "Paid to LiftUp" threshold inconsistent with practice
 `POST /api/payments` and the QB-receipt email handler mark `mfr_invoice_paid=true` once payments reach `total_retail + adjustments − total_commission`. Since we actually pay full retail, a partial payment can flip an invoice to paid early. Fix: threshold should be `total_retail + retail adjustments` (exclude `commission_credit` adjustments), matching the Dashboard.
 
+### Shopify re-sync resets order statuses (confirmed 2026-12-01, not fixed)
+`syncMonth()` (`backend/index.js`) deletes every order on the month's invoice and re-inserts them from Shopify; `processOrders()` (`backend/shopify.js`) hard-codes `status: 'sold'` and sets no `note`. Existing order statuses and notes are not carried over (invoice status fields and adjustments *are* preserved). So re-syncing a month after any order was marked `before` / `after` / `warranty` / `rental` — manually in the invoice editor or via the returns flow — silently:
+- flips those lines back to `sold` and adds them back into `total_retail` / `total_commission`
+- removes the `before` row created by a partial-return split (the kept row comes back at full original qty)
+- drops per-order notes
+
+Credits already created are untouched (they're denormalized and keyed by `order_no`), so the invoice ends up overstated while the credits still exist. Triggers: the "Sync" button on the invoice page, the Dashboard sync button (always last month), and the `monthly-sync` cron (last month, on the 1st — usually the first build of that invoice, so low risk). The invoice-page sync replaces the editor state with the synced result, so saving afterwards also persists the reset.
+
+Exposed as of 2026-12-01: Jul 2026 #11427 and Aug 2026 #11438 (both `before`). Don't re-sync those months until fixed.
+
+Fix: in `syncMonth`, load the existing orders first and carry over `status` / `note` by `order_no + sku` (and re-create split rows), the same way adjustments are preserved.
+
 ### Data anomalies (as of 2026-11-03, not corrected)
 - **Jul 2026**: `mfr_amount_paid` = $36,330 vs. $1,983 due — looks like a multi-month payment allocated entirely to July.
 - **Mar 2026**: `mfr_invoice_paid=true` but `mfr_amount_paid` = $0 (flag set manually, no payment recorded). Dashboard outstanding is correct; only the all-time "Paid to LiftUp" total is understated.
