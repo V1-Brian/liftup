@@ -47,6 +47,7 @@ export const api = {
   getReturnLines:     (id)         => req('GET',    `/api/returns/${id}/lines`),
   processReturn:      (id, d)      => req('POST',   `/api/returns/${id}/process`, d),
   dismissReturn:      (id)         => req('POST',   `/api/returns/${id}/dismiss`),
+  refreshReturnTracking: ()        => req('POST',   '/api/returns/refresh-tracking'),
 
   getShipments:       ()           => req('GET',    '/api/shipments'),
   retryShopifySync:   (id)         => req('POST',   `/api/shipments/${id}/retry-sync`),

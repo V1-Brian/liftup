@@ -107,9 +107,14 @@ function detectEmailType(subject = '', fromAddr = '') {
 }
 
 /**
- * Parse Amazon "Refund Initiated" / return notification email.
- * Returns { amazon_order_id, refund_amount } or null if no order ID found.
+ * Parse Amazon "Return authorization notification" / refund email.
+ * Returns { amazon_order_id, refund_amount, return_carrier, return_tracking_number }
+ * or null if no order ID found.
  * amazon_order_id is the canonical Amazon format: XXX-XXXXXXX-XXXXXXX
+ * The return label's carrier + tracking ID appear as
+ *   "Return Shipping Carrier: UPS Tracking ID: 1Z035CV89054561351"
+ * The label exists as soon as the return is authorized — it does NOT mean the
+ * customer has shipped the item (see ups.js for live status).
  */
 function parseAmazonReturnEmail(text = '', html = '', subject = '') {
   const body = text || html.replace(/<[^>]+>/g, ' ');
@@ -123,7 +128,17 @@ function parseAmazonReturnEmail(text = '', html = '', subject = '') {
   const amtMatch = fullText.match(/(?:refund(?:ed)?|amount)[:\s]+\$?\s*([\d,]+\.\d{2})/i);
   const refund_amount = amtMatch ? parseFloat(amtMatch[1].replace(/,/g, '')) : null;
 
-  return { amazon_order_id, refund_amount };
+  return { amazon_order_id, refund_amount, ...parseReturnTracking(fullText) };
+}
+
+/** Extract { return_carrier, return_tracking_number } from an Amazon return email body. */
+function parseReturnTracking(text = '') {
+  const carrierMatch  = text.match(/Return Shipping Carrier:\s*([A-Za-z][A-Za-z ]{0,20}?)\s+Tracking ID/i);
+  const trackingMatch = text.match(/Tracking ID:\s*([A-Za-z0-9]{8,40})\b/i);
+  const return_tracking_number = trackingMatch ? trackingMatch[1].toUpperCase() : null;
+  let return_carrier = carrierMatch ? carrierMatch[1].trim() : null;
+  if (!return_carrier && return_tracking_number && /^1Z/.test(return_tracking_number)) return_carrier = 'UPS';
+  return { return_carrier, return_tracking_number };
 }
 
 // ── Line item extraction from QuickBooks HTML ─────────────────────────────────
@@ -390,6 +405,7 @@ module.exports = {
   parseQBPaymentEmail,
   parseBankTransferEmail,
   parseAmazonReturnEmail,
+  parseReturnTracking,
   parseShopifyOrderEmail,
   parseUPSShipmentEmail,
   compareInvoices,

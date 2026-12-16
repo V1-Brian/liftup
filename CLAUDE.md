@@ -33,6 +33,7 @@ Sales commission tracking app. Tracks monthly invoices, orders, SKU configs, and
   `ZOHO_INVOICE_FOLDER_ID`, `ZOHO_PAYMENT_FOLDER_ID`, `ZOHO_CREDIT_FOLDER_ID`,
   `ZOHO_AMAZON_RETURNS_FOLDER_ID`, `ZOHO_ORDERS_FOLDER_ID`, `ZOHO_SHIPMENTS_FOLDER_ID`
 - **Also set** (blog module): `ANTHROPIC_API_KEY`, `SHOPIFY_BLOG_ID_HOME_CARE`, `SHOPIFY_BLOG_ID_PROFESSIONAL_CARE`, `SHOPIFY_BLOG_ID_BUYERSGUIDE`
+- **Optional** (live return tracking): `UPS_CLIENT_ID`, `UPS_CLIENT_SECRET` — UPS developer app (developer.ups.com) with the Tracking product. Without them, return tracking numbers still show as links but no live status is fetched.
 - Known values for reference:
   - `LIFTUP_EMAIL` = `cyo@liftup.us`
   - `OUR_EMAIL` = `info@rizeup.care` (Zoho sender; also CCed on all outbound reports)
@@ -155,6 +156,14 @@ New columns on `credits`, supporting a third status `'canceled'`:
 
 Run: `DATABASE_URL="..." node backend/migrate_v10.js`
 
+### Migration v11 (migrate_v11.js)
+New columns on `pending_returns` (return shipment tracking):
+- `return_carrier VARCHAR(20)`, `return_tracking_number VARCHAR(40)` — parsed from the Amazon "Return authorization notification" email (`Return Shipping Carrier: UPS Tracking ID: 1Z…`). The migration backfills both from the stored `email_body`.
+- `tracking_status VARCHAR(20)` — `'label_created'` | `'in_transit'` | `'delivered'` | `'exception'` | `'not_found'`; null = never checked
+- `tracking_status_text`, `tracking_last_event_at`, `tracking_delivered_at`, `tracking_checked_at`, `tracking_error`
+
+Run: `DATABASE_URL="..." node backend/migrate_v11.js`
+
 ---
 
 ## Email automation
@@ -176,7 +185,7 @@ Emails land in a **Zoho Mail** inbox. The system polls six dedicated Zoho folder
 - **LiftUp invoices** — sent from QuickBooks (`@intuit.com` or `@quickbooks.com`). Subject varies: `"Invoice - April sales 4 Raizer M 1 Carry case"`, `"Invoice - March Sales"`, etc. Body contains `BALANCE DUE $X,XXX.00` but **no invoice number** — the invoice number is only in the PDF attachment filename (`INVOICE_XXXX.pdf`) or behind the tracking redirect link. The system extracts the billing month from the subject line (e.g., "April" → `2026-04`) and records the email total for reconciliation; `invoices.invoice_number` must be entered manually.
 - **QB payment receipts** — also from QuickBooks. Subject: `"Payment receipt"` or similar. Contains amount paid, invoice number, payment date.
 - **Bank transfer notifications** — from the bank. Subject contains "deposit", "transfer received", "ACH", or "wire". Contains amount and date; no invoice reference (requires manual allocation via the commission payment modal).
-- **Amazon return notifications** — from Amazon (`@amazon.com`). Subject contains "refund" or "return" and includes Amazon Order ID (`XXX-XXXXXXX-XXXXXXX`). Creates a `pending_returns` row for user review. Matched to an order via `orders.amazon_order_id` (populated during Shopify sync — see note below). **Unlike the Orders/Shipments folders, this folder has no historical-cutoff filter** — the first-ever poll of this folder (2026-05-05) ingested Zoho's entire backlog as if every email were new, producing a burst of `pending_returns` rows that had already been resolved manually long before this feature existed (bulk-dismissed after the fact). Normal ongoing polling is unaffected.
+- **Amazon return notifications** — from Amazon (`@amazon.com`). Subject contains "refund" or "return" and includes Amazon Order ID (`XXX-XXXXXXX-XXXXXXX`). Creates a `pending_returns` row for user review. Matched to an order via `orders.amazon_order_id` (populated during Shopify sync — see note below). **Unlike the Orders/Shipments folders, this folder has no historical-cutoff filter** — the first-ever poll of this folder (2026-05-05) ingested Zoho's entire backlog as if every email were new, producing a burst of `pending_returns` rows that had already been resolved manually long before this feature existed (bulk-dismissed after the fact). Normal ongoing polling is unaffected. The email also carries the prepaid return label's carrier + tracking ID, stored on the row (see "Return shipment tracking" below).
 - **Shopify new order notifications** — from Shopify (`@shopify.com`) or subject matches "new order #XXXX". Creates a `shipments` row with the order number.
 - **UPS shipment notifications** — from UPS (`@ups.com`) or subject contains tracking number (`1Z...`). Extracts tracking number and "Reference Number 1" (LiftUp enters the Shopify order # here). Updates `shipments` row and creates a Shopify fulfillment to notify the customer. On first poll of the Liftup Shipments folder, emails received before 2026-07-02 are silently marked as processed without triggering Shopify updates.
 
@@ -209,6 +218,7 @@ Both require `Authorization: Bearer <CRON_SECRET>` (sent automatically by Vercel
 - `backend/shopify.js` — Shopify OAuth token exchange + paginated order fetch + channel detection + `updateShopifyTracking(store, token, orderName, trackingNumber)` (creates fulfillment via fulfillment_orders API)
 - `backend/zoho-mail.js` — Zoho Mail API client: `fetchFolderMessages`, `fetchUnreadMessages`, `fetchMessageContent`, `markAsRead`, `sendEmail`, `uploadAttachment`; in-memory token cache
 - `backend/email-parser.js` — parsers for all 6 email types: `parseLiftUpInvoiceEmail`, `parseQBPaymentEmail`, `parseBankTransferEmail`, `parseAmazonReturnEmail`, `parseShopifyOrderEmail`, `parseUPSShipmentEmail`; `detectEmailType`; `compareInvoices`
+- `backend/ups.js` — UPS Tracking API client: `isUpsConfigured()`, `trackUpsPackage(trackingNumber)` → `{ status, description, last_event_at, delivered_at, location }`; in-memory OAuth token cache
 - `backend/report-generator.js` — `buildSalesReport` and `buildCommissionInvoice`; uses pdfkit + V1 Ventures logo from `backend/assets/logo.png`
 - `backend/blog-generator.js` — `generateAndPublishBlogPost()`: picks next topic, calls Claude API, posts to Shopify Articles API, logs to `blog_posts_log`
 - `backend/blog-topics.js` — ordered array of 40 SEO keyword topics (four content pillars)
@@ -251,6 +261,7 @@ Both require `Authorization: Bearer <CRON_SECRET>` (sent automatically by Vercel
 | GET | `/api/returns/:id/lines` | All `sold` order lines on the same Amazon order (same invoice, same `amazon_order_id`, falling back to `order_no`) — the units a return can cover |
 | POST | `/api/returns/:id/process` | Process a return: `{ disposition: 'before' \| 'after', credit_types?: ['retail'\|'commission', ...], lines?: [{ order_id, qty }] }` — `lines` picks which units came back (omit = full return of every line); updates order status, generates credits for 'after' (defaults to both types; pass a subset when only one side actually applies), recalculates invoice totals |
 | POST | `/api/returns/:id/dismiss` | Dismiss a return without action |
+| POST | `/api/returns/refresh-tracking` | Re-check UPS status for open returns with a return label (skips delivered); returns `{ configured, checked, errors }`. Also runs at the end of every `/api/email/poll` |
 | GET | `/api/shipments` | List all shipments ordered by created_at DESC |
 | POST | `/api/shipments/:id/retry-sync` | Retry Shopify fulfillment sync for a failed shipment |
 
@@ -297,6 +308,15 @@ Shopify always reports lines as `sold`, and `syncMonth()` deletes + re-inserts t
 - Lines missing from Shopify are dropped (see Known issues).
 
 Applies to the invoice-page Sync button, the Dashboard sync button and the `monthly-sync` cron.
+
+---
+
+## Return shipment tracking
+Amazon issues the prepaid return label at authorization, so a tracking number alone does **not** mean the customer shipped the item. `refreshReturnTracking()` in `backend/index.js` asks UPS for the live status of every open (`pending`/`unmatched`) return with a UPS label, except ones already `delivered`. It runs after every email poll (cron every 4h) and from the Dashboard "↻ Refresh tracking" button.
+
+UPS activity type → `tracking_status`: `M`/`MV` → `label_created`; `D` → `delivered`; `X`/`RS` → `exception`; no record → `not_found`; anything else → `in_transit`.
+
+Dashboard pending returns show `Shopify #… · Amazon …`, a status badge and a carrier tracking link, sorted delivered → exception → in transit → not shipped. **Delivered = back at LiftUp, awaiting inspection** — those are the returns that actually need processing. Times are stored as UPS reports them (scan-location local time, no zone) and displayed as UTC dates so the calendar date doesn't shift.
 
 ---
 
@@ -361,6 +381,9 @@ Credits start as `status='open'` (except the canceled-on-creation case above). T
 6. Process with `disposition='before'` → order excluded from invoice totals; 2 credits created with `status='canceled'`, visible under "Show canceled", never auto-applied
 7. Multi-line order (e.g. #11453 Raizer + carry case): untick one line → credits only for the ticked line; `pending_returns.notes` lists the returned units
 8. `before` with partial qty on a qty>1 line → row split into `sold` (kept) + `before` (returned); invoice totals drop by only the returned units
+
+9. Dashboard return card shows `Shopify #…` next to the Amazon order ID, plus the return tracking link
+10. With `UPS_CLIENT_*` set: "↻ Refresh tracking" fills `tracking_status`; delivered returns sort to the top with a green "Delivered to LiftUp … — awaiting inspection" badge. Without them, the button explains UPS isn't configured; links still work
 
 ### Feature 5 — Canceling credits
 1. Credits page → "Cancel out" on an open credit → moves to Canceled list with reason + date

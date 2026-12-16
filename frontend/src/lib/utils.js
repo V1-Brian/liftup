@@ -114,3 +114,40 @@ export const STATUS_OPTIONS = [
   { val: 'warranty', label: 'Warranty replacement' },
   { val: 'rental',   label: 'Rental charge' },
 ]
+
+// ── Return shipment tracking ────────────────────────────────────────────────
+export function trackingUrl(carrier, number) {
+  if (!number) return null
+  const n = encodeURIComponent(number)
+  switch ((carrier || '').toUpperCase()) {
+    case 'USPS':  return `https://tools.usps.com/go/TrackConfirmAction?tLabels=${n}`
+    case 'FEDEX': return `https://www.fedex.com/fedextrack/?trknbr=${n}`
+    default:      return `https://www.ups.com/track?loc=en_US&tracknum=${n}`
+  }
+}
+
+// UPS scan times are stored as-is (scan-location local time), so format in UTC
+// to keep the calendar date from shifting.
+function fmtScanDate(ts) {
+  return ts ? new Date(ts).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' }) : ''
+}
+
+// tracking_status → { label, style, rank } — rank sorts returns that need action first
+export function returnTrackingInfo(r) {
+  switch (r.tracking_status) {
+    case 'delivered':
+      return { rank: 0, label: ['Delivered to LiftUp', fmtScanDate(r.tracking_delivered_at), '— awaiting inspection'].filter(Boolean).join(' '),
+               style: { background: 'var(--green-bg)', color: 'var(--green)' } }
+    case 'exception':
+      return { rank: 1, label: 'Shipping exception', style: { background: 'var(--red-bg)', color: 'var(--red)' } }
+    case 'in_transit':
+      return { rank: 2, label: `In transit${r.tracking_last_event_at ? ' · last scan ' + fmtScanDate(r.tracking_last_event_at) : ''}`,
+               style: { background: 'var(--info-bg)', color: 'var(--info)' } }
+    case 'label_created':
+    case 'not_found':
+      return { rank: 3, label: 'Not shipped yet — label only',
+               style: { background: 'var(--bg3)', color: 'var(--text2)' } }
+    default:
+      return { rank: 4, label: null, style: null }
+  }
+}

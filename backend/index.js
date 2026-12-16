@@ -8,6 +8,7 @@ const { detectEmailType, parseLiftUpInvoiceEmail, parseQBPaymentEmail, parseBank
 const { fetchFolderMessages, fetchUnreadMessages, fetchMessageContent, markAsRead, sendEmail } = require('./zoho-mail');
 const { buildSalesReport, buildCommissionInvoice } = require('./report-generator');
 const { runBlogPost } = require('./blog-generator');
+const { isUpsConfigured, trackUpsPackage } = require('./ups');
 
 const app  = express();
 const pool = new Pool({
@@ -1162,6 +1163,14 @@ async function processEmail(subject, fromAddr, text, html) {
       [parsed.amazon_order_id]
     );
     if (existing.length) {
+      // A later email may carry the return label when the first one didn't
+      if (parsed.return_tracking_number) {
+        await pool.query(
+          `UPDATE pending_returns SET return_carrier=$1, return_tracking_number=$2
+           WHERE id=$3 AND return_tracking_number IS NULL`,
+          [parsed.return_carrier, parsed.return_tracking_number, existing[0].id]
+        );
+      }
       return { type: 'duplicate_return', amazon_order_id: parsed.amazon_order_id };
     }
 
@@ -1178,11 +1187,12 @@ async function processEmail(subject, fromAddr, text, html) {
     const { rows: [ret] } = await pool.query(
       `INSERT INTO pending_returns
          (amazon_order_id, refund_amount, email_subject, email_from, email_body,
-          order_id, invoice_id, status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
+          order_id, invoice_id, status, return_carrier, return_tracking_number)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
       [
         parsed.amazon_order_id, parsed.refund_amount, subject, fromAddr, text,
         matched[0]?.order_id || null, matched[0]?.invoice_id || null, status,
+        parsed.return_carrier, parsed.return_tracking_number,
       ]
     );
 
@@ -1298,6 +1308,12 @@ app.get('/api/email/poll', async (req, res) => {
     return res.status(401).json({ error: 'Unauthorized' });
   }
 
+  // Every poll response also refreshes live carrier status for open returns
+  const send = async body => {
+    body.return_tracking = await refreshReturnTracking().catch(e => ({ error: e.message }));
+    res.json(body);
+  };
+
   try {
     // Poll specific folders if configured; fall back to full-inbox search
     const invoiceFolderId  = process.env.ZOHO_INVOICE_FOLDER_ID;
@@ -1325,7 +1341,7 @@ app.get('/api/email/poll', async (req, res) => {
       messages = await fetchUnreadMessages(50);
     }
 
-    if (!messages.length) return res.json({ ok: true, processed: 0, summary: [], results: [] });
+    if (!messages.length) return send({ ok: true, processed: 0, summary: [], results: [] });
 
     // Filter out already-processed messages
     const ids = messages.map(m => m.messageId);
@@ -1354,7 +1370,7 @@ app.get('/api/email/poll', async (req, res) => {
       );
     }
 
-    if (!newMsgs.length) return res.json({ ok: true, processed: 0, summary: ['all messages already processed'], results: [] });
+    if (!newMsgs.length) return send({ ok: true, processed: 0, summary: ['all messages already processed'], results: [] });
 
     const results    = [];
     const toMarkRead = [];
@@ -1385,7 +1401,7 @@ app.get('/api/email/poll', async (req, res) => {
     const summary = Object.entries(counts).map(([type, n]) => `${n} ${type.replace(/_/g, ' ')}`);
     console.log(`Email poll complete: ${results.length} messages — ${summary.join(', ')}`);
 
-    res.json({ ok: true, processed: results.length, summary, results });
+    await send({ ok: true, processed: results.length, summary, results });
   } catch (e) {
     console.error('Email poll error:', e.message);
     res.status(500).json({ error: e.message });
@@ -1434,6 +1450,9 @@ app.get('/api/returns/pending', async (_, res) => {
     const { rows } = await pool.query(
       `SELECT pr.id, pr.amazon_order_id, pr.refund_amount, pr.status,
               pr.received_at, pr.email_subject,
+              pr.return_carrier, pr.return_tracking_number,
+              pr.tracking_status, pr.tracking_status_text, pr.tracking_last_event_at,
+              pr.tracking_delivered_at, pr.tracking_checked_at, pr.tracking_error,
               o.order_no, o.sku, o.qty, o.sale_price, o.comm_total, o.status AS order_status,
               s.name AS sku_name,
               i.month AS invoice_month
@@ -1445,6 +1464,47 @@ app.get('/api/returns/pending', async (_, res) => {
        ORDER BY pr.received_at DESC`
     );
     res.json(rows);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Refresh live carrier status for every open return that has a UPS return label.
+// Delivered is terminal, so those rows are not re-checked. No-op without UPS creds.
+async function refreshReturnTracking() {
+  if (!isUpsConfigured()) return { configured: false, checked: 0 };
+  const { rows } = await pool.query(
+    `SELECT id, return_tracking_number FROM pending_returns
+     WHERE status IN ('pending','unmatched')
+       AND return_tracking_number IS NOT NULL
+       AND upper(coalesce(return_carrier, 'UPS')) = 'UPS'
+       AND tracking_status IS DISTINCT FROM 'delivered'`
+  );
+  let checked = 0, errors = 0;
+  for (const r of rows) {
+    try {
+      const t = await trackUpsPackage(r.return_tracking_number);
+      await pool.query(
+        `UPDATE pending_returns
+         SET tracking_status=$1, tracking_status_text=$2, tracking_last_event_at=$3,
+             tracking_delivered_at=$4, tracking_checked_at=NOW(), tracking_error=NULL
+         WHERE id=$5`,
+        [t.status, [t.description, t.location].filter(Boolean).join(' — ') || null,
+         t.last_event_at, t.delivered_at, r.id]
+      );
+      checked++;
+    } catch (e) {
+      errors++;
+      await pool.query(
+        'UPDATE pending_returns SET tracking_checked_at=NOW(), tracking_error=$1 WHERE id=$2',
+        [e.message, r.id]
+      );
+    }
+  }
+  return { configured: true, checked, errors };
+}
+
+app.post('/api/returns/refresh-tracking', async (_, res) => {
+  try {
+    res.json(await refreshReturnTracking());
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 

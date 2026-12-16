@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api } from '../lib/api'
-import { fmt, fmtMonth } from '../lib/utils'
+import { fmt, fmtMonth, trackingUrl, returnTrackingInfo } from '../lib/utils'
 import RecordPaymentModal from '../components/RecordPaymentModal'
 import ProcessReturnModal from '../components/ProcessReturnModal'
 
@@ -23,7 +23,36 @@ export default function Dashboard() {
   const [polling,         setPolling]         = useState(false)
   const [pollMsg,         setPollMsg]         = useState(null)
   const [statusRows,      setStatusRows]      = useState([])
+  const [trackingBusy,    setTrackingBusy]    = useState(false)
+  const [trackingMsg,     setTrackingMsg]     = useState(null)
   const navigate = useNavigate()
+
+  // Returns that need action first: delivered → exception → in transit → not shipped
+  const sortedReturns = [...pendingReturns].sort((a, b) => returnTrackingInfo(a).rank - returnTrackingInfo(b).rank)
+  const returnCounts = (() => {
+    const n = s => pendingReturns.filter(r => s.includes(r.tracking_status)).length
+    if (!pendingReturns.some(r => r.tracking_status)) return null
+    return [
+      [n(['delivered']), 'delivered'],
+      [n(['exception']), 'exception'],
+      [n(['in_transit']), 'in transit'],
+      [n(['label_created', 'not_found']), 'not shipped'],
+    ].filter(([c]) => c > 0).map(([c, l]) => `${c} ${l}`).join(' · ')
+  })()
+
+  async function handleRefreshTracking() {
+    setTrackingBusy(true); setTrackingMsg(null)
+    try {
+      const result = await api.refreshReturnTracking()
+      if (!result.configured) {
+        setTrackingMsg('Live UPS tracking isn\'t set up yet — add UPS_CLIENT_ID and UPS_CLIENT_SECRET in Vercel. Tracking links still work.')
+      } else if (result.errors) {
+        setTrackingMsg(`${result.errors} tracking check${result.errors > 1 ? 's' : ''} failed — hover the ⚠ for details.`)
+      }
+      setPendingReturns(await api.getPendingReturns())
+    } catch (e) { setTrackingMsg(e.message) }
+    finally { setTrackingBusy(false) }
+  }
 
   // Payment balances (includes adjustment/credit sums). Refetched whenever the
   // invoice list changes, so every existing refresh path also updates these.
@@ -174,26 +203,56 @@ export default function Dashboard() {
 
       {pendingReturns.length > 0 && (
         <div style={{ marginBottom: '1.5rem' }}>
-          <div className="card-title" style={{ marginBottom: '0.75rem' }}>
-            ↩ Pending Returns ({pendingReturns.length})
-          </div>
-          {pendingReturns.map(r => (
-            <div key={r.id} style={{ background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: 8, padding: '0.75rem 1rem', marginBottom: '0.5rem', display: 'flex', alignItems: 'center', gap: '1rem', flexWrap: 'wrap' }}>
-              <div style={{ flex: 1, minWidth: 200 }}>
-                <div style={{ fontWeight: 600, fontSize: 13 }}>{r.amazon_order_id}</div>
-                {r.sku_name
-                  ? <div style={{ fontSize: 12, color: 'var(--text2)', marginTop: 2 }}>{r.sku_name} × {r.qty} — {r.invoice_month ? fmtMonth(r.invoice_month) : 'unknown month'}</div>
-                  : <div style={{ fontSize: 12, color: 'var(--amber)', marginTop: 2 }}>⚠ No matching order found</div>
-                }
-              </div>
-              {r.refund_amount && (
-                <div style={{ fontSize: 13, fontWeight: 600 }}>{fmt(r.refund_amount)}</div>
-              )}
-              <button className="btn btn-sm" onClick={() => setReturnModal(r)}>
-                Review →
-              </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap', marginBottom: '0.75rem' }}>
+            <div className="card-title" style={{ margin: 0 }}>
+              ↩ Pending Returns ({pendingReturns.length})
             </div>
-          ))}
+            {returnCounts && (
+              <div style={{ fontSize: 12, color: 'var(--text2)' }}>{returnCounts}</div>
+            )}
+            <button className="btn btn-sm" style={{ marginLeft: 'auto' }} onClick={handleRefreshTracking} disabled={trackingBusy}>
+              {trackingBusy ? 'Checking UPS…' : '↻ Refresh tracking'}
+            </button>
+          </div>
+          {trackingMsg && (
+            <div className="alert alert-warn" style={{ marginBottom: '0.5rem', fontSize: 13 }}>{trackingMsg}</div>
+          )}
+          {sortedReturns.map(r => {
+            const t   = returnTrackingInfo(r)
+            const url = trackingUrl(r.return_carrier, r.return_tracking_number)
+            return (
+              <div key={r.id} style={{ background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: 8, padding: '0.75rem 1rem', marginBottom: '0.5rem', display: 'flex', alignItems: 'center', gap: '1rem', flexWrap: 'wrap' }}>
+                <div style={{ flex: 1, minWidth: 200 }}>
+                  <div style={{ fontSize: 13 }}>
+                    {r.order_no
+                      ? <><strong>Shopify {r.order_no}</strong><span style={{ color: 'var(--text2)' }}> · Amazon {r.amazon_order_id}</span></>
+                      : <strong>Amazon {r.amazon_order_id}</strong>}
+                  </div>
+                  {r.sku_name
+                    ? <div style={{ fontSize: 12, color: 'var(--text2)', marginTop: 2 }}>{r.sku_name} × {r.qty} — {r.invoice_month ? fmtMonth(r.invoice_month) : 'unknown month'}</div>
+                    : <div style={{ fontSize: 12, color: 'var(--amber)', marginTop: 2 }}>⚠ No matching order found</div>
+                  }
+                  {(t.label || url) && (
+                    <div style={{ fontSize: 12, marginTop: 4, display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                      {t.label && <span className="badge" style={t.style} title={r.tracking_status_text || ''}>{t.label}</span>}
+                      {url && (
+                        <a href={url} target="_blank" rel="noreferrer" style={{ color: 'var(--info)' }}>
+                          {r.return_carrier || 'Track'} {r.return_tracking_number} ↗
+                        </a>
+                      )}
+                      {r.tracking_error && <span style={{ color: 'var(--amber)' }} title={r.tracking_error}>⚠ tracking check failed</span>}
+                    </div>
+                  )}
+                </div>
+                {r.refund_amount && (
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>{fmt(r.refund_amount)}</div>
+                )}
+                <button className="btn btn-sm" onClick={() => setReturnModal(r)}>
+                  Review →
+                </button>
+              </div>
+            )
+          })}
         </div>
       )}
 

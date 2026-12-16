@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { api } from '../lib/api'
-import { fmt, fmtMonth } from '../lib/utils'
+import { fmt, fmtMonth, trackingUrl, returnTrackingInfo } from '../lib/utils'
 
 export default function ProcessReturnModal({ returnItem, onClose, onProcessed }) {
   const [saving,  setSaving]  = useState(false)
@@ -11,6 +11,7 @@ export default function ProcessReturnModal({ returnItem, onClose, onProcessed })
   const [selected, setSelected] = useState({})     // order_id → returned qty (0 = not returned)
 
   const isMatched = !!returnItem.order_id || !!returnItem.order_no
+  const tracking  = returnTrackingInfo(returnItem)
 
   useEffect(() => {
     if (!isMatched) return
@@ -85,9 +86,25 @@ export default function ProcessReturnModal({ returnItem, onClose, onProcessed })
               </div>
             )}
             {returnItem.refund_amount && (
-              <div>
+              <div style={{ marginBottom: 4 }}>
                 <span style={{ color: 'var(--text2)' }}>Refund amount: </span>
                 <strong>{fmt(returnItem.refund_amount)}</strong>
+              </div>
+            )}
+            {returnItem.return_tracking_number && (
+              <div>
+                <span style={{ color: 'var(--text2)' }}>Return shipment: </span>
+                <a href={trackingUrl(returnItem.return_carrier, returnItem.return_tracking_number)} target="_blank" rel="noreferrer" style={{ color: 'var(--info)' }}>
+                  {returnItem.return_carrier || 'Track'} {returnItem.return_tracking_number} ↗
+                </a>
+                {tracking.label && (
+                  <div style={{ marginTop: 4 }}>
+                    <span className="badge" style={tracking.style}>{tracking.label}</span>
+                    {returnItem.tracking_status_text && (
+                      <span style={{ color: 'var(--text2)', fontSize: 12, marginLeft: 6 }}>{returnItem.tracking_status_text}</span>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </div>
