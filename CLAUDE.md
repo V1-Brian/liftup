@@ -33,7 +33,7 @@ Sales commission tracking app. Tracks monthly invoices, orders, SKU configs, and
   `ZOHO_INVOICE_FOLDER_ID`, `ZOHO_PAYMENT_FOLDER_ID`, `ZOHO_CREDIT_FOLDER_ID`,
   `ZOHO_AMAZON_RETURNS_FOLDER_ID`, `ZOHO_ORDERS_FOLDER_ID`, `ZOHO_SHIPMENTS_FOLDER_ID`
 - **Also set** (blog module): `ANTHROPIC_API_KEY`, `SHOPIFY_BLOG_ID_HOME_CARE`, `SHOPIFY_BLOG_ID_PROFESSIONAL_CARE`, `SHOPIFY_BLOG_ID_BUYERSGUIDE`
-- **Optional** (live return tracking): `UPS_CLIENT_ID`, `UPS_CLIENT_SECRET` — UPS developer app (developer.ups.com) with the Tracking product. Without them, return tracking numbers still show as links but no live status is fetched.
+- **Optional** (live return tracking): `UPS_CLIENT_ID`, `UPS_CLIENT_SECRET` — UPS developer app (developer.ups.com) with the Tracking product. Without them, return tracking numbers still show as links but no live status is fetched. **Not yet set as of 2026-12-18** — see "UPS Tracking API setup" below.
 - Known values for reference:
   - `LIFTUP_EMAIL` = `cyo@liftup.us`
   - `OUR_EMAIL` = `info@rizeup.care` (Zoho sender; also CCed on all outbound reports)
@@ -156,7 +156,7 @@ New columns on `credits`, supporting a third status `'canceled'`:
 
 Run: `DATABASE_URL="..." node backend/migrate_v10.js`
 
-### Migration v11 (migrate_v11.js)
+### Migration v11 (migrate_v11.js — applied 2026-12-16; backfilled tracking on 52 of 53 stored returns)
 New columns on `pending_returns` (return shipment tracking):
 - `return_carrier VARCHAR(20)`, `return_tracking_number VARCHAR(40)` — parsed from the Amazon "Return authorization notification" email (`Return Shipping Carrier: UPS Tracking ID: 1Z…`). The migration backfills both from the stored `email_body`.
 - `tracking_status VARCHAR(20)` — `'label_created'` | `'in_transit'` | `'delivered'` | `'exception'` | `'not_found'`; null = never checked
@@ -217,13 +217,13 @@ Both require `Authorization: Bearer <CRON_SECRET>` (sent automatically by Vercel
 - `backend/commission.js` — `calcCommission(sku, price, channel) → {flat, mkt, amz, total}`
 - `backend/shopify.js` — Shopify OAuth token exchange + paginated order fetch + channel detection + `updateShopifyTracking(store, token, orderName, trackingNumber)` (creates fulfillment via fulfillment_orders API)
 - `backend/zoho-mail.js` — Zoho Mail API client: `fetchFolderMessages`, `fetchUnreadMessages`, `fetchMessageContent`, `markAsRead`, `sendEmail`, `uploadAttachment`; in-memory token cache
-- `backend/email-parser.js` — parsers for all 6 email types: `parseLiftUpInvoiceEmail`, `parseQBPaymentEmail`, `parseBankTransferEmail`, `parseAmazonReturnEmail`, `parseShopifyOrderEmail`, `parseUPSShipmentEmail`; `detectEmailType`; `compareInvoices`
+- `backend/email-parser.js` — parsers for all 6 email types: `parseLiftUpInvoiceEmail`, `parseQBPaymentEmail`, `parseBankTransferEmail`, `parseAmazonReturnEmail`, `parseShopifyOrderEmail`, `parseUPSShipmentEmail`; `detectEmailType`; `compareInvoices`; `parseReturnTracking` (return label carrier + tracking ID, used by `parseAmazonReturnEmail` and the v11 backfill)
 - `backend/ups.js` — UPS Tracking API client: `isUpsConfigured()`, `trackUpsPackage(trackingNumber)` → `{ status, description, last_event_at, delivered_at, location }`; in-memory OAuth token cache
 - `backend/report-generator.js` — `buildSalesReport` and `buildCommissionInvoice`; uses pdfkit + V1 Ventures logo from `backend/assets/logo.png`
 - `backend/blog-generator.js` — `generateAndPublishBlogPost()`: picks next topic, calls Claude API, posts to Shopify Articles API, logs to `blog_posts_log`
 - `backend/blog-topics.js` — ordered array of 40 SEO keyword topics (four content pillars)
 - `frontend/src/lib/api.js` — all API calls
-- `frontend/src/lib/utils.js` — `calcCommission`, `fmt`, `fmtMonth`, `STATUS_OPTIONS`, `parseShopifyCSV`
+- `frontend/src/lib/utils.js` — `calcCommission`, `fmt`, `fmtMonth`, `STATUS_OPTIONS`, `parseShopifyCSV`, `trackingUrl(carrier, number)`, `returnTrackingInfo(row)` (badge label/style + sort rank for a return's tracking status)
 - `frontend/src/pages/` — Dashboard, InvoicePage, SkuPage, HistoryPage, CreditsPage, ShipmentsPage
 - `frontend/src/components/RecordPaymentModal.jsx` — modal for recording LiftUp invoice payments and commission receipts
 - `frontend/src/components/ProcessReturnModal.jsx` — modal for processing a pending return: lists every sold line on the Amazon order (all ticked at full qty by default) so the user can pick which units came back; before/after disposition; on "after" lets user toggle which credit type(s) — retail and/or commission — actually apply
@@ -317,6 +317,15 @@ Amazon issues the prepaid return label at authorization, so a tracking number al
 UPS activity type → `tracking_status`: `M`/`MV` → `label_created`; `D` → `delivered`; `X`/`RS` → `exception`; no record → `not_found`; anything else → `in_transit`.
 
 Dashboard pending returns show `Shopify #… · Amazon …`, a status badge and a carrier tracking link, sorted delivered → exception → in transit → not shipped. **Delivered = back at LiftUp, awaiting inspection** — those are the returns that actually need processing. Times are stored as UPS reports them (scan-location local time, no zone) and displayed as UTC dates so the calendar date doesn't shift.
+
+All Amazon return labels seen so far are UPS (tracking numbers `1Z035CV8…`, `1ZY228K5…`, `1ZA468W1…`). Non-UPS labels would show a link but are skipped by the refresh.
+
+### UPS Tracking API setup (pending)
+1. A UPS **shipper account number** is required before an app can be created (ups.com → open a business account; identity verified by credit card or EIN; free unless used for shipping). Use our own account, not LiftUp's.
+2. developer.ups.com → log in → **Create Application** (or **My Apps → Add Apps**) → "I want to integrate UPS technology into my business" → select the account number → contact/address form → app name (anything); Callback URL blank (client-credentials flow only) → add product **Tracking** (Authorization (OAuth) is pre-selected) → **Save**.
+3. Copy Client ID + Client Secret from the app page (the secret may be shown only once).
+4. `printf '…' | vercel env add UPS_CLIENT_ID production` and the same for `UPS_CLIENT_SECRET`, then redeploy (`vercel --prod` or any push) — env vars apply only to new deploys.
+5. Dashboard → "↻ Refresh tracking". `ups.js` response parsing has only been tested against stubbed responses built from UPS's documented format — check the first real refresh; per-row failures land in `pending_returns.tracking_error` (shown as "⚠ tracking check failed" on hover).
 
 ---
 
