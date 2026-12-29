@@ -4,7 +4,7 @@ const cors    = require('cors');
 const { Pool } = require('pg');
 const { calcCommission } = require('./commission');
 const { getAccessToken, fetchOrdersForMonth, processOrders, updateShopifyTracking } = require('./shopify');
-const { detectEmailType, parseLiftUpInvoiceEmail, parseQBPaymentEmail, parseBankTransferEmail, parseAmazonReturnEmail, parseShopifyOrderEmail, parseUPSShipmentEmail, compareInvoices } = require('./email-parser');
+const { detectEmailType, parseLiftUpInvoiceEmail, parseQBPaymentEmail, parseBankTransferEmail, parseAmazonReturnEmail, parseShopifyOrderEmail, parseUPSShipmentEmail, parseTrackingReplyEmail, compareInvoices } = require('./email-parser');
 const { fetchFolderMessages, fetchUnreadMessages, fetchMessageContent, markAsRead, sendEmail } = require('./zoho-mail');
 const { buildSalesReport, buildCommissionInvoice } = require('./report-generator');
 const { runBlogPost } = require('./blog-generator');
@@ -978,33 +978,55 @@ app.post('/api/shipments/:id/retry-sync', async (req, res) => {
     const s = rows[0];
     if (!s.tracking_number) return res.status(400).json({ error: 'No tracking number to sync' });
 
-    const store        = process.env.SHOPIFY_STORE;
-    const clientId     = process.env.SHOPIFY_CLIENT_ID;
-    const clientSecret = process.env.SHOPIFY_CLIENT_SECRET;
-    if (!store || !clientId || !clientSecret) {
-      return res.status(500).json({ error: 'Shopify env vars not configured' });
-    }
-
-    const token = await getAccessToken(store, clientId, clientSecret);
-    const { shopify_order_id } = await updateShopifyTracking(store, token, s.order_no, s.tracking_number);
-    await pool.query(
-      `UPDATE shipments SET shopify_synced=TRUE, shopify_synced_at=NOW(),
-       shopify_order_id=COALESCE(shopify_order_id,$1), shopify_sync_error=NULL WHERE id=$2`,
-      [shopify_order_id, s.id]
-    );
-    res.json({ ok: true, order_no: s.order_no, shopify_order_id });
+    const sync = await pushShipmentToShopify(s.order_no, splitTracking(s.tracking_number));
+    if (!sync.shopify_synced) return res.status(500).json({ error: sync.sync_error });
+    res.json({ ok: true, order_no: s.order_no, ...sync });
   } catch (e) {
-    await pool.query(
-      `UPDATE shipments SET shopify_sync_error=$1 WHERE id=$2`,
-      [e.message, req.params.id]
-    );
     res.status(500).json({ error: e.message });
   }
 });
 
+// shipments.tracking_number holds one or more numbers, comma-separated (multi-box)
+const splitTracking = s => (s || '').split(/[\s,]+/).filter(Boolean);
+
+// Tracking replies received before this are recorded on the Shipments page but NOT
+// pushed to Shopify, so moving old replies into the folder can't send customers
+// "your order shipped" emails for orders delivered long ago. Push those from the
+// Shipments page if the order really is still unfulfilled.
+const TRACKING_REPLY_AUTO_PUSH_FROM = Date.parse('2026-12-28T00:00:00Z');
+
+// Push tracking number(s) to Shopify as a fulfillment (notifies the customer) and
+// record the outcome on the shipments row. Never throws.
+async function pushShipmentToShopify(orderNo, numbers) {
+  const store        = process.env.SHOPIFY_STORE;
+  const clientId     = process.env.SHOPIFY_CLIENT_ID;
+  const clientSecret = process.env.SHOPIFY_CLIENT_SECRET;
+  if (!store || !clientId || !clientSecret) {
+    return { shopify_synced: false, sync_error: 'Shopify env vars not configured' };
+  }
+  try {
+    const token = await getAccessToken(store, clientId, clientSecret);
+    const r = await updateShopifyTracking(store, token, orderNo, numbers);
+    await pool.query(
+      `UPDATE shipments SET shopify_synced=TRUE, shopify_synced_at=NOW(),
+         shopify_order_id=COALESCE(shopify_order_id,$1), shopify_sync_error=$2
+       WHERE order_no=$3`,
+      [r.shopify_order_id, r.warning || null, orderNo]
+    );
+    return { shopify_synced: true, sync_error: r.warning || null, already_fulfilled: !!r.already_fulfilled };
+  } catch (e) {
+    await pool.query('UPDATE shipments SET shopify_sync_error=$1 WHERE order_no=$2', [e.message, orderNo]);
+    console.error(`Shopify tracking sync failed for ${orderNo}:`, e.message);
+    return { shopify_synced: false, sync_error: e.message };
+  }
+}
+
 // ── EMAIL PROCESSING (shared logic used by the Zoho poll endpoint) ───────────
-async function processEmail(subject, fromAddr, text, html) {
-  const emailType = detectEmailType(subject, fromAddr);
+// forcedType: set when the source folder already says what the email is
+// (e.g. the Liftup Tracking folder → 'tracking_reply').
+// opts.receivedTime: the email's received time (ms), when known.
+async function processEmail(subject, fromAddr, text, html, forcedType = null, opts = {}) {
+  const emailType = forcedType || detectEmailType(subject, fromAddr);
 
   // ── LiftUp invoice email → auto-populate invoice_number ──────────────────
   if (emailType === 'liftup_invoice') {
@@ -1256,38 +1278,73 @@ async function processEmail(subject, fromAddr, text, html) {
       [parsed.order_no, parsed.tracking_number, parsed.shipped_at || null, subject]
     );
 
-    // Push tracking to Shopify
-    let shopifySynced = false;
-    let syncError     = null;
-    try {
-      const store       = process.env.SHOPIFY_STORE;
-      const clientId    = process.env.SHOPIFY_CLIENT_ID;
-      const clientSecret= process.env.SHOPIFY_CLIENT_SECRET;
-      if (store && clientId && clientSecret) {
-        const token = await getAccessToken(store, clientId, clientSecret);
-        const { shopify_order_id } = await updateShopifyTracking(store, token, parsed.order_no, parsed.tracking_number);
-        await pool.query(
-          `UPDATE shipments SET shopify_synced=TRUE, shopify_synced_at=NOW(), shopify_order_id=COALESCE(shopify_order_id,$1), shopify_sync_error=NULL
-           WHERE order_no=$2`,
-          [shopify_order_id, parsed.order_no]
-        );
-        shopifySynced = true;
-      }
-    } catch (e) {
-      syncError = e.message;
-      await pool.query(
-        `UPDATE shipments SET shopify_sync_error=$1 WHERE order_no=$2`,
-        [e.message, parsed.order_no]
-      );
-      console.error(`Shopify tracking sync failed for ${parsed.order_no}:`, e.message);
-    }
-
+    const sync = await pushShipmentToShopify(parsed.order_no, [parsed.tracking_number]);
     return {
       type:            'ups_shipment',
       order_no:        parsed.order_no,
       tracking_number: parsed.tracking_number,
-      shopify_synced:  shopifySynced,
-      sync_error:      syncError,
+      shopify_synced:  sync.shopify_synced,
+      sync_error:      sync.sync_error,
+    };
+  }
+
+  // ── LiftUp rep's reply on a Shopify order thread → tracking + push to Shopify ─
+  // "RE: [Rize Up Home Care] Order #11479 placed by …" with the UPS tracking
+  // number(s) at the top. More reliable than UPS's own emails, which don't always arrive.
+  if (emailType === 'tracking_reply') {
+    const ourEmail = (process.env.OUR_EMAIL || '').toLowerCase();
+    if (ourEmail && fromAddr.toLowerCase().includes(ourEmail)) {
+      return { type: 'tracking_reply_ours_skipped' };
+    }
+    const parsed = parseTrackingReplyEmail(text, html, subject);
+    if (!parsed) {
+      await pool.query(
+        `INSERT INTO unmatched_emails (subject, from_addr, text_body, reason) VALUES ($1,$2,$3,'unparseable')`,
+        [subject, fromAddr, text]
+      );
+      return { type: 'unmatched', reason: 'unparseable' };
+    }
+    // A question / chatter reply in the order thread — nothing to do
+    if (!parsed.tracking_numbers.length) {
+      return { type: 'tracking_reply_no_tracking', order_no: parsed.order_no };
+    }
+
+    const { rows: [existing] } = await pool.query('SELECT * FROM shipments WHERE order_no=$1', [parsed.order_no]);
+    const prev  = splitTracking(existing?.tracking_number);
+    const fresh = parsed.tracking_numbers.filter(n => !prev.includes(n));
+    if (!fresh.length) return { type: 'tracking_reply_duplicate', order_no: parsed.order_no };
+    const all = [...prev, ...fresh];
+
+    await pool.query(
+      `INSERT INTO shipments (order_no, tracking_number, shipped_at, tracking_updated_at, shipment_email_subject)
+       VALUES ($1, $2, NOW(), NOW(), $3)
+       ON CONFLICT (order_no) DO UPDATE
+         SET tracking_number        = EXCLUDED.tracking_number,
+             shipped_at             = COALESCE(shipments.shipped_at, EXCLUDED.shipped_at),
+             tracking_updated_at    = NOW(),
+             shipment_email_subject = EXCLUDED.shipment_email_subject`,
+      [parsed.order_no, all.join(', '), subject]
+    );
+
+    // Already fulfilled from an earlier email: don't create a second fulfillment —
+    // a later number may be a correction or a separate shipment. Flag it instead.
+    if (existing?.shopify_synced) {
+      const note = `New tracking ${fresh.join(', ')} received after the order was already fulfilled in Shopify — check whether it's a correction or a second shipment`;
+      await pool.query('UPDATE shipments SET shopify_sync_error=$1 WHERE order_no=$2', [note, parsed.order_no]);
+      return { type: 'tracking_reply_after_fulfillment', order_no: parsed.order_no, tracking_numbers: all };
+    }
+
+    if (opts.receivedTime && opts.receivedTime < TRACKING_REPLY_AUTO_PUSH_FROM) {
+      return { type: 'tracking_reply_recorded_only', order_no: parsed.order_no, tracking_numbers: all };
+    }
+
+    const sync = await pushShipmentToShopify(parsed.order_no, all);
+    return {
+      type:             'tracking_reply',
+      order_no:         parsed.order_no,
+      tracking_numbers: all,
+      shopify_synced:   sync.shopify_synced,
+      sync_error:       sync.sync_error,
     };
   }
 
@@ -1322,6 +1379,7 @@ app.get('/api/email/poll', async (req, res) => {
     const returnsFolderId  = process.env.ZOHO_AMAZON_RETURNS_FOLDER_ID;
     const ordersFolderId   = process.env.ZOHO_ORDERS_FOLDER_ID;
     const shipmentsFolderId= process.env.ZOHO_SHIPMENTS_FOLDER_ID;
+    const trackingFolderId = process.env.ZOHO_TRACKING_FOLDER_ID;  // LiftUp rep's tracking replies
 
     let messages;
     if (invoiceFolderId || paymentFolderId) {
@@ -1332,6 +1390,7 @@ app.get('/api/email/poll', async (req, res) => {
         returnsFolderId   ? fetchFolderMessages(returnsFolderId,   50) : Promise.resolve([]),
         ordersFolderId    ? fetchFolderMessages(ordersFolderId,    50) : Promise.resolve([]),
         shipmentsFolderId ? fetchFolderMessages(shipmentsFolderId, 50) : Promise.resolve([]),
+        trackingFolderId  ? fetchFolderMessages(trackingFolderId,  50) : Promise.resolve([]),
       ]);
       messages = results.flatMap(r => {
         if (r.status === 'rejected') { console.error('Folder fetch error:', r.reason?.message); return []; }
@@ -1378,7 +1437,9 @@ app.get('/api/email/poll', async (req, res) => {
     for (const msg of newMsgs) {
       try {
         const { text, html } = await fetchMessageContent(msg.folderId, msg.messageId);
-        const result = await processEmail(msg.subject || '', msg.fromAddress || '', text, html);
+        const forcedType = trackingFolderId && msg.folderId === trackingFolderId ? 'tracking_reply' : null;
+        const result = await processEmail(msg.subject || '', msg.fromAddress || '', text, html, forcedType,
+          { receivedTime: Number(msg.receivedTime) || null });
         results.push({ messageId: msg.messageId, subject: msg.subject, ...result });
         toMarkRead.push(msg.messageId);
       } catch (e) {

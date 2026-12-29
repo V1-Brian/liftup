@@ -125,18 +125,56 @@ function processOrders(shopifyOrders, skuMap) {
   return orders;
 }
 
+const upsTrackUrl = n => `https://www.ups.com/track?tracknum=${n}`;
+
+// Attach every tracking number (multi-box shipments) to an existing fulfillment.
+// REST fulfillment create takes a single number, so the rest go through GraphQL.
+// The mutation was renamed (…V2 → no suffix) in later API versions; try both.
+async function setFulfillmentTrackingNumbers(store, token, fulfillmentId, numbers) {
+  const url = `https://${store}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`;
+  const variables = {
+    id: `gid://shopify/Fulfillment/${fulfillmentId}`,
+    t:  { company: 'UPS', numbers, urls: numbers.map(upsTrackUrl) },
+  };
+  for (const field of ['fulfillmentTrackingInfoUpdate', 'fulfillmentTrackingInfoUpdateV2']) {
+    const query = `mutation($id: ID!, $t: FulfillmentTrackingInput!) {
+      ${field}(fulfillmentId: $id, trackingInfoInput: $t, notifyCustomer: false) { userErrors { field message } }
+    }`;
+    const res = await fetch(url, {
+      method:  'POST',
+      headers: { 'X-Shopify-Access-Token': token, 'Content-Type': 'application/json' },
+      body:    JSON.stringify({ query, variables }),
+    });
+    if (!res.ok) throw new Error(`Shopify GraphQL ${res.status}: ${await res.text()}`);
+    const data = await res.json();
+    if (data.errors?.some(e => e.extensions?.code === 'undefinedField' || /doesn't exist/i.test(e.message))) continue;
+    if (data.errors?.length) throw new Error(`Shopify GraphQL: ${data.errors.map(e => e.message).join('; ')}`);
+    const userErrors = data.data?.[field]?.userErrors || [];
+    if (userErrors.length) throw new Error(`Shopify tracking update: ${userErrors.map(e => e.message).join('; ')}`);
+    return;
+  }
+  throw new Error('Shopify tracking update mutation not available in this API version');
+}
+
 /**
- * Find a Shopify order by its name (e.g. "#11407") and create a fulfillment
- * with the given UPS tracking number.
+ * Find a Shopify order by its name (e.g. "#11407") and create a fulfillment with
+ * UPS tracking (notifies the customer).
  *
  * Requires scopes: read_orders, read_merchant_managed_fulfillment_orders,
  *                  write_merchant_managed_fulfillment_orders
  *
- * Returns { shopify_order_id, fulfillment_id } on success.
- * Returns { shopify_order_id, fulfillment_id: null } if already fulfilled.
+ * trackingNumbers: one number or an array (multi-box). The fulfillment is created
+ * with the first number; extra numbers are added afterwards. If that second step
+ * fails the order is still fulfilled — the error is returned as `warning`.
+ * Returns { shopify_order_id, fulfillment_id, already_fulfilled, warning };
+ * fulfillment_id is null and already_fulfilled true if the order was already fulfilled.
  * Throws on API error or if no open fulfillment order is found.
  */
-async function updateShopifyTracking(store, token, orderName, trackingNumber) {
+async function updateShopifyTracking(store, token, orderName, trackingNumbers) {
+  const numbers = (Array.isArray(trackingNumbers) ? trackingNumbers : [trackingNumbers]).filter(Boolean);
+  if (!numbers.length) throw new Error('No tracking number given');
+  const trackingNumber = numbers[0];
+
   // 1. Find the order by name
   const searchUrl = `https://${store}/admin/api/${SHOPIFY_API_VERSION}/orders.json` +
     `?name=${encodeURIComponent(orderName)}&status=any&fields=id,name,fulfillment_status&limit=5`;
@@ -147,7 +185,7 @@ async function updateShopifyTracking(store, token, orderName, trackingNumber) {
   const order = orders[0];
 
   if (order.fulfillment_status === 'fulfilled') {
-    return { shopify_order_id: order.id, fulfillment_id: null };
+    return { shopify_order_id: order.id, fulfillment_id: null, already_fulfilled: true };
   }
 
   // 2. Get open fulfillment orders (requires read_merchant_managed_fulfillment_orders)
@@ -172,7 +210,7 @@ async function updateShopifyTracking(store, token, orderName, trackingNumber) {
         tracking_info: {
           number:  trackingNumber,
           company: 'UPS',
-          url:     `https://www.ups.com/track?tracknum=${trackingNumber}`,
+          url:     upsTrackUrl(trackingNumber),
         },
         notify_customer: true,
       },
@@ -181,7 +219,16 @@ async function updateShopifyTracking(store, token, orderName, trackingNumber) {
   if (!fulfillRes.ok) throw new Error(`Shopify create fulfillment ${fulfillRes.status}: ${await fulfillRes.text()}`);
   const { fulfillment } = await fulfillRes.json();
 
-  return { shopify_order_id: order.id, fulfillment_id: fulfillment.id };
+  let warning = null;
+  if (numbers.length > 1) {
+    try {
+      await setFulfillmentTrackingNumbers(store, token, fulfillment.id, numbers);
+    } catch (e) {
+      warning = `Fulfilled with ${trackingNumber} only — add ${numbers.slice(1).join(', ')} in Shopify manually (${e.message})`;
+    }
+  }
+
+  return { shopify_order_id: order.id, fulfillment_id: fulfillment.id, already_fulfilled: false, warning };
 }
 
 module.exports = { getAccessToken, fetchOrdersForMonth, processOrders, updateShopifyTracking };

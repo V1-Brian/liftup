@@ -69,6 +69,9 @@ function detectEmailType(subject = '', fromAddr = '') {
   const sub  = subject.toLowerCase();
   const from = fromAddr.toLowerCase();
 
+  // LiftUp rep's reply on a Shopify order thread ("RE: [Rize Up Home Care] Order #11479 placed by …")
+  if (isTrackingReplySubject(subject)) return 'tracking_reply';
+
   // Amazon return/refund notifications — check before generic invoice rules
   if (from.includes('amazon.com') || from.includes('amazon.co')) {
     if (sub.includes('refund') || sub.includes('return') || sub.includes('a-to-z')) {
@@ -375,6 +378,37 @@ function parseShopifyOrderEmail(text = '', html = '', subject = '') {
   return { order_no, shopify_order_id };
 }
 
+/** A reply ("RE:") on a Shopify order notification thread. */
+function isTrackingReplySubject(subject = '') {
+  return /^\s*re\s*:/i.test(subject) && /order\s*#\d{3,6}\b/i.test(subject);
+}
+
+/**
+ * Parse the LiftUp rep's reply to a Shopify new-order email, e.g.
+ *   Subject: RE: [Rize Up Home Care] Order #11476 placed by Susan Cornes
+ *   Body:    1 of 2 1Z4329824216464409 2 of 2 1Z4329824208141219 Kind Regards, … From: Rize Up Home Care <…> …
+ * The order # comes from the subject. Tracking numbers are taken only from the
+ * reply itself — the text before the first quoted "From:" header — so numbers
+ * in older messages of the thread are not picked up again.
+ * Returns { order_no, tracking_numbers: [] } or null if the subject has no order #.
+ * tracking_numbers is empty for replies that are just questions.
+ */
+function parseTrackingReplyEmail(text = '', html = '', subject = '') {
+  const orderMatch = subject.match(/order\s*#(\d{3,6})\b/i);
+  if (!orderMatch) return null;
+  const order_no = '#' + orderMatch[1];
+
+  const body = text || html.replace(/<[^>]+>/g, ' ');
+  const quoteAt = body.search(/\bFrom:\s|-----Original Message-----|\bOn [^\n]{5,80} wrote:/i);
+  const reply = quoteAt >= 0 ? body.slice(0, quoteAt) : body;
+
+  const tracking_numbers = [...new Set(
+    (reply.match(/\b1Z[A-Z0-9]{16}\b/gi) || []).map(t => t.toUpperCase())
+  )];
+
+  return { order_no, tracking_numbers };
+}
+
 /**
  * Parse a UPS shipment notification email.
  * Returns { tracking_number, order_no, shipped_at } or null.
@@ -408,5 +442,6 @@ module.exports = {
   parseReturnTracking,
   parseShopifyOrderEmail,
   parseUPSShipmentEmail,
+  parseTrackingReplyEmail,
   compareInvoices,
 };

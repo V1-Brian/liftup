@@ -8,7 +8,7 @@
 - Always use "LiftUp" (not "manufacturer") in UI labels and documentation
 
 ## What this app is
-Sales commission tracking app. Tracks monthly invoices, orders, SKU configs, and commission calculations across Shopify and Amazon channels. Manages the full billing cycle: Shopify sync → invoice generation → credit memos → payment tracking → email-driven automation. Also tracks real-time order shipments: new Shopify orders and UPS tracking numbers are captured from email and synced back to Shopify as fulfillments.
+Sales commission tracking app. Tracks monthly invoices, orders, SKU configs, and commission calculations across Shopify and Amazon channels. Manages the full billing cycle: Shopify sync → invoice generation → credit memos → payment tracking → email-driven automation. Also tracks real-time order shipments: new Shopify orders and UPS tracking numbers are captured from email (primarily the LiftUp rep's replies on Shopify order threads) and synced back to Shopify as fulfillments.
 
 ## Stack
 - **Frontend**: React 18 + Vite, React Router v6. Lives in `frontend/`.
@@ -31,9 +31,10 @@ Sales commission tracking app. Tracks monthly invoices, orders, SKU configs, and
   `CRON_SECRET`, `LIFTUP_EMAIL`, `OUR_EMAIL`,
   `ZOHO_CLIENT_ID`, `ZOHO_CLIENT_SECRET`, `ZOHO_REFRESH_TOKEN`, `ZOHO_ACCOUNT_ID`, `ZOHO_REGION`,
   `ZOHO_INVOICE_FOLDER_ID`, `ZOHO_PAYMENT_FOLDER_ID`, `ZOHO_CREDIT_FOLDER_ID`,
-  `ZOHO_AMAZON_RETURNS_FOLDER_ID`, `ZOHO_ORDERS_FOLDER_ID`, `ZOHO_SHIPMENTS_FOLDER_ID`
+  `ZOHO_AMAZON_RETURNS_FOLDER_ID`, `ZOHO_ORDERS_FOLDER_ID`, `ZOHO_SHIPMENTS_FOLDER_ID`,
+  `ZOHO_TRACKING_FOLDER_ID` (LiftUp rep's tracking replies — see "Shipments + tracking replies")
 - **Also set** (blog module): `ANTHROPIC_API_KEY`, `SHOPIFY_BLOG_ID_HOME_CARE`, `SHOPIFY_BLOG_ID_PROFESSIONAL_CARE`, `SHOPIFY_BLOG_ID_BUYERSGUIDE`
-- **Optional** (live return tracking): `UPS_CLIENT_ID`, `UPS_CLIENT_SECRET` — UPS developer app (developer.ups.com) with the Tracking product. Without them, return tracking numbers still show as links but no live status is fetched. **Not yet set as of 2026-12-18** — see "UPS Tracking API setup" below.
+- **Optional** (live return tracking): `UPS_CLIENT_ID`, `UPS_CLIENT_SECRET` — UPS developer app (developer.ups.com) with the Tracking product. Without them, return tracking numbers still show as links but no live status is fetched. **Set 2026-12-28**; first real refresh checked 7 returns with 0 errors.
 - Known values for reference:
   - `LIFTUP_EMAIL` = `cyo@liftup.us`
   - `OUR_EMAIL` = `info@rizeup.care` (Zoho sender; also CCed on all outbound reports)
@@ -169,7 +170,7 @@ Run: `DATABASE_URL="..." node backend/migrate_v11.js`
 ## Email automation
 
 ### Architecture
-Emails land in a **Zoho Mail** inbox. The system polls six dedicated Zoho folders every 4 hours via a Vercel cron (and on-demand via the "✉ Check emails" Dashboard button). No third-party webhook or MX record setup required.
+Emails land in a **Zoho Mail** inbox. The system polls seven dedicated Zoho folders every 4 hours via a Vercel cron (and on-demand via the "✉ Check emails" Dashboard button). No third-party webhook or MX record setup required.
 
 ### Zoho folders (all created and configured)
 | Folder | Folder ID | Env var |
@@ -180,6 +181,7 @@ Emails land in a **Zoho Mail** inbox. The system polls six dedicated Zoho folder
 | Amazon Returns | `7267523000000422018` | `ZOHO_AMAZON_RETURNS_FOLDER_ID` |
 | Liftup Orders | (set in Vercel) | `ZOHO_ORDERS_FOLDER_ID` |
 | Liftup Shipments | (set in Vercel) | `ZOHO_SHIPMENTS_FOLDER_ID` |
+| LiftUp rep tracking replies | (set in Vercel) | `ZOHO_TRACKING_FOLDER_ID` — every email here is treated as a tracking reply |
 
 ### Email sources
 - **LiftUp invoices** — sent from QuickBooks (`@intuit.com` or `@quickbooks.com`). Subject varies: `"Invoice - April sales 4 Raizer M 1 Carry case"`, `"Invoice - March Sales"`, etc. Body contains `BALANCE DUE $X,XXX.00` but **no invoice number** — the invoice number is only in the PDF attachment filename (`INVOICE_XXXX.pdf`) or behind the tracking redirect link. The system extracts the billing month from the subject line (e.g., "April" → `2026-04`) and records the email total for reconciliation; `invoices.invoice_number` must be entered manually.
@@ -187,7 +189,8 @@ Emails land in a **Zoho Mail** inbox. The system polls six dedicated Zoho folder
 - **Bank transfer notifications** — from the bank. Subject contains "deposit", "transfer received", "ACH", or "wire". Contains amount and date; no invoice reference (requires manual allocation via the commission payment modal).
 - **Amazon return notifications** — from Amazon (`@amazon.com`). Subject contains "refund" or "return" and includes Amazon Order ID (`XXX-XXXXXXX-XXXXXXX`). Creates a `pending_returns` row for user review. Matched to an order via `orders.amazon_order_id` (populated during Shopify sync — see note below). **Unlike the Orders/Shipments folders, this folder has no historical-cutoff filter** — the first-ever poll of this folder (2026-05-05) ingested Zoho's entire backlog as if every email were new, producing a burst of `pending_returns` rows that had already been resolved manually long before this feature existed (bulk-dismissed after the fact). Normal ongoing polling is unaffected. The email also carries the prepaid return label's carrier + tracking ID, stored on the row (see "Return shipment tracking" below).
 - **Shopify new order notifications** — from Shopify (`@shopify.com`) or subject matches "new order #XXXX". Creates a `shipments` row with the order number.
-- **UPS shipment notifications** — from UPS (`@ups.com`) or subject contains tracking number (`1Z...`). Extracts tracking number and "Reference Number 1" (LiftUp enters the Shopify order # here). Updates `shipments` row and creates a Shopify fulfillment to notify the customer. On first poll of the Liftup Shipments folder, emails received before 2026-07-02 are silently marked as processed without triggering Shopify updates.
+- **UPS shipment notifications** — from UPS (`@ups.com`) or subject contains tracking number (`1Z...`). Extracts tracking number and "Reference Number 1" (LiftUp enters the Shopify order # here). Updates `shipments` row and creates a Shopify fulfillment to notify the customer. On first poll of the Liftup Shipments folder, emails received before 2026-07-02 are silently marked as processed without triggering Shopify updates. **Unreliable** — UPS often doesn't send one (only 2 of 78 shipments got tracking this way by 2026-12-28).
+- **LiftUp rep tracking replies** — the primary tracking source. When a Shopify order email reaches LiftUp (`orders@liftup.us`), their rep (usually `cyo@liftup.us`) replies on the thread with the UPS tracking number(s): subject `RE: [Rize Up Home Care] Order #11479 placed by …`, body starts with `1Z…` (multi-box: `1 of 2 1Z… 2 of 2 1Z…`) above the quoted original. See "Shipments + tracking replies" below.
 
 ### Invoice mismatch detection
 When a LiftUp invoice email is received, the system compares against our records:
@@ -204,7 +207,7 @@ The `email_invoice_total` column is always updated; mismatches are flagged for r
 | Path | Schedule | Purpose |
 |------|----------|---------|
 | `GET /api/cron/monthly-sync` | `0 8 1 * *` | 1st of month, 8 AM UTC — sync Shopify → send sales report + commission invoice to LiftUp (CC `OUR_EMAIL`) |
-| `GET /api/email/poll` | `0 */4 * * *` | Every 4 hours — poll all 6 Zoho folders for new inbound emails |
+| `GET /api/email/poll` | `0 */4 * * *` | Every 4 hours — poll all 7 Zoho folders for new inbound emails |
 | `GET /api/cron/blog-post` | `0 10 * * 1` | Every Monday 10 AM UTC — generate + publish one SEO blog post to Shopify |
 
 Both require `Authorization: Bearer <CRON_SECRET>` (sent automatically by Vercel). To trigger manually use `vercel curl /api/email/poll` or the Dashboard "✉ Check emails" button.
@@ -217,7 +220,7 @@ Both require `Authorization: Bearer <CRON_SECRET>` (sent automatically by Vercel
 - `backend/commission.js` — `calcCommission(sku, price, channel) → {flat, mkt, amz, total}`
 - `backend/shopify.js` — Shopify OAuth token exchange + paginated order fetch + channel detection + `updateShopifyTracking(store, token, orderName, trackingNumber)` (creates fulfillment via fulfillment_orders API)
 - `backend/zoho-mail.js` — Zoho Mail API client: `fetchFolderMessages`, `fetchUnreadMessages`, `fetchMessageContent`, `markAsRead`, `sendEmail`, `uploadAttachment`; in-memory token cache
-- `backend/email-parser.js` — parsers for all 6 email types: `parseLiftUpInvoiceEmail`, `parseQBPaymentEmail`, `parseBankTransferEmail`, `parseAmazonReturnEmail`, `parseShopifyOrderEmail`, `parseUPSShipmentEmail`; `detectEmailType`; `compareInvoices`; `parseReturnTracking` (return label carrier + tracking ID, used by `parseAmazonReturnEmail` and the v11 backfill)
+- `backend/email-parser.js` — parsers for all 7 email types: `parseLiftUpInvoiceEmail`, `parseQBPaymentEmail`, `parseBankTransferEmail`, `parseAmazonReturnEmail`, `parseShopifyOrderEmail`, `parseUPSShipmentEmail`, `parseTrackingReplyEmail`; `detectEmailType`; `compareInvoices`; `parseReturnTracking` (return label carrier + tracking ID, used by `parseAmazonReturnEmail` and the v11 backfill)
 - `backend/ups.js` — UPS Tracking API client: `isUpsConfigured()`, `trackUpsPackage(trackingNumber)` → `{ status, description, last_event_at, delivered_at, location }`; in-memory OAuth token cache
 - `backend/report-generator.js` — `buildSalesReport` and `buildCommissionInvoice`; uses pdfkit + V1 Ventures logo from `backend/assets/logo.png`
 - `backend/blog-generator.js` — `generateAndPublishBlogPost()`: picks next topic, calls Claude API, posts to Shopify Articles API, logs to `blog_posts_log`
@@ -253,7 +256,7 @@ Both require `Authorization: Bearer <CRON_SECRET>` (sent automatically by Vercel
 | DELETE | `/api/credits/:id` | Hard-delete a credit (for mistakes); removes its adjustment if applied |
 | POST | `/api/credits/:id/apply` | Manually apply an open credit to a chosen invoice month |
 | POST | `/api/credits/send-snapshot` | Email open credits summary to `LIFTUP_EMAIL` CC `OUR_EMAIL`; triggered by "✉ Send snapshot" button on Credits page |
-| GET | `/api/email/poll` | Poll all 6 Zoho folders for new emails (cron every 4h + manual) |
+| GET | `/api/email/poll` | Poll all 7 Zoho folders for new emails (cron every 4h + manual); also refreshes return tracking |
 | GET | `/api/email/unmatched` | List unresolved unmatched emails |
 | POST | `/api/email/unmatched/:id/resolve` | Mark unmatched email resolved |
 | POST | `/api/email/unmatched/:id/reprocess` | Re-run the parser on a stored unmatched email (marks resolved on success) |
@@ -268,6 +271,16 @@ Both require `Authorization: Bearer <CRON_SECRET>` (sent automatically by Vercel
 ---
 
 ## ⚙️ Known issues / pending work
+
+### Tracking-reply folder not yet configured (as of 2026-12-29)
+The tracking-reply poller (see "Shipments + tracking replies") is deployed, but `ZOHO_TRACKING_FOLDER_ID` is **not set in Vercel yet** — until it is, the poll skips that folder (replies only get picked up if one lands in another polled folder). Next steps:
+1. User creates a Zoho Mail folder (e.g. "Liftup Tracking"). Optional Zoho filter: subject contains `[Rize Up Home Care] Order`, subject starts with `RE:`, sender contains `liftup.us` → move to that folder. Rep replies currently sit in the inbox (folder `7267523000000008014`).
+2. Look up the folder ID: `GET https://mail.zoho.com/api/accounts/7267523000000008002/folders` (token from the Zoho refresh-token flow in `backend/zoho-mail.js`).
+3. `printf '<id>' | vercel env add ZOHO_TRACKING_FOLDER_ID production` (and `preview`), then redeploy.
+4. Dashboard "✉ Check emails" → confirm shipments get tracking. Replies before 2026-12-28 are recorded only; push still-unfulfilled ones from the Shipments page.
+5. Watch the first real multi-box order in Shopify (multi-number GraphQL step only tested against stubs).
+
+Also from the 2026-12-28 return-tracking check: #11461, #11462, #11454, #11453 are delivered back to LiftUp (ready to process); #11443 has been label-only since Sep 22 (likely dismissable).
 
 ### Zoho attachment upload (PDF reports)
 Outbound emails currently send HTML body only. Attaching PDFs fails with "0 bytes" from Zoho's attachment pre-upload endpoint when using Node.js native `fetch` + `FormData`. The `fileName` query-parameter workaround resolves the filename issue but not the content. PDF generation itself works (pdfkit, ~3–10 KB). Needs further investigation — likely requires switching to a manual multipart body or `node-fetch`/`form-data` npm package.
@@ -320,12 +333,29 @@ Dashboard pending returns show `Shopify #… · Amazon …`, a status badge and 
 
 All Amazon return labels seen so far are UPS (tracking numbers `1Z035CV8…`, `1ZY228K5…`, `1ZA468W1…`). Non-UPS labels would show a link but are skipped by the refresh.
 
-### UPS Tracking API setup (pending)
+### UPS Tracking API setup (done 2026-12-28 — kept for reference / credential rotation)
 1. A UPS **shipper account number** is required before an app can be created (ups.com → open a business account; identity verified by credit card or EIN; free unless used for shipping). Use our own account, not LiftUp's.
 2. developer.ups.com → log in → **Create Application** (or **My Apps → Add Apps**) → "I want to integrate UPS technology into my business" → select the account number → contact/address form → app name (anything); Callback URL blank (client-credentials flow only) → add product **Tracking** (Authorization (OAuth) is pre-selected) → **Save**.
 3. Copy Client ID + Client Secret from the app page (the secret may be shown only once).
 4. `printf '…' | vercel env add UPS_CLIENT_ID production` and the same for `UPS_CLIENT_SECRET`, then redeploy (`vercel --prod` or any push) — env vars apply only to new deploys.
-5. Dashboard → "↻ Refresh tracking". `ups.js` response parsing has only been tested against stubbed responses built from UPS's documented format — check the first real refresh; per-row failures land in `pending_returns.tracking_error` (shown as "⚠ tracking check failed" on hover).
+5. Dashboard → "↻ Refresh tracking". Verified against live UPS data 2026-12-28 (delivered / in transit / label-only all mapped correctly). Per-row failures land in `pending_returns.tracking_error` (shown as "⚠ tracking check failed" on hover).
+
+---
+
+## Shipments + tracking replies
+UPS's own shipment emails rarely arrive, so the primary tracking source is the LiftUp rep's reply on each Shopify order thread (see "Email sources"). The user files those replies into the Zoho folder set as `ZOHO_TRACKING_FOLDER_ID`; every email there is processed as `tracking_reply`. A `RE: … Order #…` email landing in any other polled folder is detected as `tracking_reply` too (`detectEmailType` checks this first).
+
+`parseTrackingReplyEmail()` takes the order # from the subject and every `1Z…` number from the reply text **before the first quoted `From:` header**, so numbers quoted from earlier messages in the thread are ignored. Verified against 48 real replies (Aug–Dec 2026): correct on all, including the 2-box #11476.
+
+Handling (`tracking_reply` in `processEmail`):
+- From `OUR_EMAIL` → skipped (our own replies in the thread)
+- No tracking number (a question / chatter reply) → skipped, not logged as unmatched
+- Numbers already stored for the order → skipped (duplicate)
+- Otherwise the new numbers are merged into `shipments.tracking_number` (comma-separated for multi-box) and pushed to Shopify via `pushShipmentToShopify()`
+- **Auto-push cutoff**: replies received before `TRACKING_REPLY_AUTO_PUSH_FROM` (2026-12-28) are only recorded, never pushed, so filing old replies can't send customers late "shipped" emails. Those rows show "→ Push to Shopify" (with a confirm) on the Shipments page.
+- If the order was already fulfilled by an earlier email, a new number is stored but **not** pushed (it may be a correction or a second shipment, e.g. #11469 got two different numbers on 2026-12-03); the row is flagged "⚠ check" on the Shipments page.
+
+`updateShopifyTracking()` (`backend/shopify.js`) creates the fulfillment via REST with the first number (`notify_customer: true`), then attaches all numbers through GraphQL `fulfillmentTrackingInfoUpdate` (falls back to `…V2` on older API versions; `notifyCustomer: false`). If that second step fails the order stays fulfilled with the first number and the row gets a warning. The same push is used by the UPS-email flow and the Shipments page Retry / Push buttons (`POST /api/shipments/:id/retry-sync`). Multi-number handling was tested against stubbed Shopify responses only — check the first real multi-box order in Shopify.
 
 ---
 
@@ -380,6 +410,10 @@ Credits start as `status='open'` (except the canceled-on-creation case above). T
 2. UPS tracking email arrives in Liftup Shipments folder with matching Reference Number 1 → tracking_number populated, Shopify fulfillment created, customer notified
 3. If sync fails: `shopify_sync_error` populated; "↺ Retry" button appears on Shipments page
 4. After fixing permissions: retry button clears error and sets `shopify_synced=true`
+5. LiftUp rep's `RE: … Order #…` reply with `1Z…` filed into the tracking folder → tracking stored, Shopify fulfillment created, customer notified
+6. Multi-box reply (`1 of 2 1Z… 2 of 2 1Z…`) → both numbers on the shipment row and on the Shopify fulfillment
+7. Reply received before 2026-12-28 → tracking stored only; "→ Push to Shopify" button shown
+8. A question reply (no `1Z…`) or one of our own replies → nothing changes
 
 ### Feature 4 — Amazon returns flow
 1. Amazon refund email → `pending_returns` row created; Dashboard shows "Pending Returns" section

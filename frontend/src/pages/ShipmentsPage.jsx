@@ -108,14 +108,18 @@ export default function ShipmentsPage() {
                   <td><ShipStatus s={s} /></td>
                   <td>
                     {s.tracking_number ? (
-                      <a
-                        href={`https://www.ups.com/track?tracknum=${s.tracking_number}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        style={{ fontFamily: 'monospace', fontSize: 12 }}
-                      >
-                        {s.tracking_number}
-                      </a>
+                      // may hold several numbers (multi-box), comma-separated
+                      s.tracking_number.split(/[\s,]+/).filter(Boolean).map(n => (
+                        <a
+                          key={n}
+                          href={`https://www.ups.com/track?tracknum=${n}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          style={{ fontFamily: 'monospace', fontSize: 12, display: 'block' }}
+                        >
+                          {n}
+                        </a>
+                      ))
                     ) : (
                       <span style={{ color: 'var(--text3)', fontSize: 12 }}>—</span>
                     )}
@@ -130,6 +134,10 @@ export default function ShipmentsPage() {
                     {s.shopify_synced
                       ? <span style={{ color: 'var(--green)' }}>
                           {s.shopify_synced_at ? new Date(s.shopify_synced_at).toLocaleDateString() : 'Yes'}
+                          {/* synced, but with a note: extra tracking not attached, or a later number arrived */}
+                          {s.shopify_sync_error && (
+                            <span style={{ color: 'var(--amber)', marginLeft: 6, cursor: 'help' }} title={s.shopify_sync_error}>⚠ check</span>
+                          )}
                         </span>
                       : s.shopify_sync_error
                         ? <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -147,7 +155,19 @@ export default function ShipmentsPage() {
                               </button>
                             )}
                           </span>
-                        : <span style={{ color: 'var(--text3)' }}>—</span>}
+                        : s.tracking_number
+                          ? <button
+                              className="btn btn-sm"
+                              style={{ fontSize: 11, padding: '1px 6px' }}
+                              disabled={retrying === s.id}
+                              title="Create the Shopify fulfillment with this tracking — notifies the customer"
+                              onClick={() => {
+                                if (window.confirm(`Mark ${s.order_no} fulfilled in Shopify with tracking ${s.tracking_number}? The customer will get a shipping email.`)) handleRetry(s.id)
+                              }}
+                            >
+                              {retrying === s.id ? '…' : '→ Push to Shopify'}
+                            </button>
+                          : <span style={{ color: 'var(--text3)' }}>—</span>}
                   </td>
                   <td style={{ fontSize: 11, color: 'var(--text3)' }}>
                     {new Date(s.created_at).toLocaleDateString()}
